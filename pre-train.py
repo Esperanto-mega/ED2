@@ -18,6 +18,7 @@ from peft import (
 
 from collator import VanillaCollator
 from rq_llama import *
+from sid_rows import train_sid_rows_only
 from utils import *
 
 parser = argparse.ArgumentParser(description = 'rqllama-pretrain')
@@ -74,6 +75,9 @@ if args.resume_from_checkpoint:
     else:
         if local_rank == 0:
             print(f"Checkpoint {checkpoint_name} not found")
+
+if args.train_sid_rows_only:
+    train_sid_rows_only(rqllama.model, rqllama.base_vocab_size)
 
 if local_rank == 0:
     rqllama.model.print_trainable_parameters()

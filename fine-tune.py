@@ -21,6 +21,7 @@ from collator import Collator
 import argparse
 from utils import *
 from rq_llama import *
+from sid_rows import train_sid_rows_only
 
 parser = argparse.ArgumentParser(description = 'rqllama-finetune')
 parser = parse_finetune_args(parser)
@@ -76,6 +77,10 @@ model.model.lm_head.original_module.weight.data = torch.cat([model.model.lm_head
 model.model.lm_head.modules_to_save.default.weight.data = torch.cat([model.model.lm_head.modules_to_save.default.weight.data, new_lm_head], dim = 0)
 
 model.config.vocab_size = len(tokenizer)
+if args.train_sid_rows_only:
+    train_sid_rows_only(model, rqllama.base_vocab_size)
+# The fine-tuning stage only uses the tokenizer and the PEFT language model.
+del rqllama
 
 # print(model.model.model.embed_tokens.original_module.weight.shape)
 # print(len(tokenizer))

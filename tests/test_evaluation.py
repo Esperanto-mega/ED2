@@ -2,10 +2,11 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from peft import LoraConfig, get_peft_model
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from data_finetune import BaseDataset
-from evaluate import build_sid_constraints, generate_topk, get_metrics_results, reduce_metrics
+from evaluate import build_sid_constraints, generate_sids, generate_topk, get_metrics_results, reduce_metrics
 
 
 class Tokenizer:
@@ -23,6 +24,50 @@ class Tokenizer:
 
 
 class EvaluationTest(unittest.TestCase):
+    def test_shared_prefill_matches_peft_generation(self):
+        torch.manual_seed(11)
+        base = LlamaForCausalLM(LlamaConfig(
+            vocab_size=64, num_hidden_layers=2, hidden_size=32, intermediate_size=48,
+            num_attention_heads=4, num_key_value_heads=2, pad_token_id=0,
+        ))
+        model = get_peft_model(base, LoraConfig(
+            task_type="CAUSAL_LM", r=2, target_modules=["q_proj", "v_proj"],
+            modules_to_save=["embed_tokens", "lm_head"],
+        )).eval()
+        blocked = torch.ones(6, 64, dtype=torch.bool)
+        for i in range(5):
+            blocked[i, 6 + 10*i:16 + 10*i] = False
+        blocked[-1, 2] = False
+        # The first row has a fully padded prefix, the second a shorter prompt.
+        ids = torch.tensor([[0, 0, 0, 0, 1], [0, 0, 1, 4, 5], [1, 4, 5, 4, 5]])
+        for beams, width in [(1, 5), (2, 1), (2, 5), (10, 5)]:
+            inputs = {"input_ids": ids[:, -width:], "attention_mask": ids[:, -width:].ne(0).long()}
+
+            def constrain(tokens, scores):
+                return scores.masked_fill(blocked[tokens.size(1) - width], -torch.inf)
+
+            reference = model.generate(
+                **inputs, max_new_tokens=6, num_beams=beams, num_return_sequences=beams,
+                logits_processor=[constrain], early_stopping=beams > 1,
+                return_dict_in_generate=True, output_scores=True,
+            )
+            calls = []
+
+            def record(module, args, kwargs):
+                calls.append((kwargs["input_ids"].shape, kwargs["past_key_values"]))
+
+            with model.get_decoder().register_forward_pre_hook(record, with_kwargs=True):
+                codes, scores = generate_sids(model, inputs, beams, blocked, filter_items=True)
+            torch.testing.assert_close(codes, reference.sequences[:, width:-1])
+            if beams > 1:
+                torch.testing.assert_close(scores, reference.sequences_scores)
+            if beams > 1 and width > 1:
+                self.assertEqual(calls[0][0], (len(ids), width - 1))
+                self.assertTrue(all(shape == (len(ids) * beams, 1) for shape, _ in calls[1:]))
+                # Only the beam-specific suffix should grow or be reordered.
+                self.assertEqual(calls[0][1][0][0].size(-2), width - 1)
+                self.assertEqual(calls[1][1][0][0].size(-2), len(blocked))
+
     def test_left_padded_beam_search_matches_prefix_callback(self):
         torch.manual_seed(3)
         tokenizer = Tokenizer()

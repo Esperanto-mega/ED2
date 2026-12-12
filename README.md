@@ -15,9 +15,17 @@ ED2-**Dual** Repo: https://huggingface.co/JayceAnova/Benchmark-Dual/tree/main
 
 **Reproduction**:
 1. Pretrain RQ-VAE and save the checkpoint: Script locates at ED2/index/run.sh.
-2. Train the ED2 framework: Script locates at ED2/instruments_pretrain.sh.
-3. Finetune the ED2 framework without ID conflicts. If index collision is acceptable, this step can be skipped. Scripts locate at ED2/infer.sh and ED2/instruments_finetune.sh.
-4. Evaluate ED2: Script locates at ED2/instruments_evaluate.sh.
+2. Set the model, checkpoint and dataset paths in `main.sh`. It runs `pre-train.py`, `generate_indices.py`, `fine-tune.py` and `evaluate-finetuned.py` in order.
+
+### Training and inference
+
+- Training tasks share source tables within each process. SeqRec, FusionSeqRec and UserSearch construct training histories at retrieval time. The `usersearch`, `user2pref` and `pref2user` fine-tuning tasks now use each example's actual IDs and text in place of literal template fields.
+- Both training scripts accept `--train_sid_rows_only`. By default both vocabulary tables are fully trainable. This option freezes their original rows and trains the added ID rows, including collision suffixes during fine-tuning. LoRA and RQ training are unchanged. This can affect text tasks. Saved weights use the standard full tables. Keep the same setting when restoring optimizer state.
+- To build both indices from a joint checkpoint in one pass, run `python generate_indices.py --ckpt_path "$CKPT_PATH" --save_path "$CKPT_PATH" --device_map 0`. The script passes pooled embeddings directly to RQ. For existing TSV files, supply both `--item_data_path` and `--user_data_path`. The separate `generate_embeddings.py` export remains available.
+- `main.sh` reads the required `--reindex` count from the new `reindex.item.json`. It includes `<p-0>`. Older files stored the maximum suffix instead, so regenerate them before using the count. The quantizer still samples codes.
+- With Transformers 4.45.2, multi-beam evaluation shares the prompt KV cache up to the final prompt token. Attention still uses a temporary dense KV tensor per layer.
+
+Run the offline CPU tests with `python -m unittest discover -s tests -v` (requires SentencePiece).
 
 ### LLM Backbone
 

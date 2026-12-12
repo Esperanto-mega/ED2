@@ -11,7 +11,7 @@ import torch.distributed as dist
 import logging
 import re
 import pdb
-import json
+from dataset_utils import HistoryWindows, load_table
 from prompt import sft_prompt, all_prompt
 import numpy as np
 
@@ -34,8 +34,7 @@ class BaseDataset(Dataset):
         self.all_items = None
 
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + self.index_file), 'r') as f:
-            self.indices = json.load(f)
+        self.indices = load_table(os.path.join(self.data_path, self.dataset + self.index_file))
 
     def get_new_tokens(self):
         if self.new_tokens is not None:
@@ -97,15 +96,14 @@ class UserFeatDataset(BaseDataset):
         self.feat_data = self._process_data()
 
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + ".user.json"), 'r') as f:
-            user_feat = json.load(f)
-            # >>> user_feat.keys()
-            # dict_keys(['user_explicit_preference', 'user_vague_intention'])
-            self.user_feat = user_feat['user_explicit_preference']
-            # >>> user_feat['0']
-            # ['The user is a passionate musician who enjoys exploring different types of musical instruments.']
-            # >>> len(user_feat)
-            # 24772
+        self.user_info = load_table(os.path.join(self.data_path, self.dataset + ".user.json"))
+        # >>> user_feat.keys()
+        # dict_keys(['user_explicit_preference', 'user_vague_intention'])
+        self.user_feat = self.user_info['user_explicit_preference']
+        # >>> user_feat['0']
+        # ['The user is a passionate musician who enjoys exploring different types of musical instruments.']
+        # >>> len(user_feat)
+        # 24772
 
     def _process_data(self):
         feat_data = []
@@ -176,45 +174,18 @@ class UserSearchDataset(BaseDataset):
         self.prompts = all_prompt["usersearch"]
 
         self._load_data()
-        self.search_data = self._process_data()
-        
+        self.search_data = HistoryWindows(self.user_inters, self.max_his_len, holdout=0,
+                                          sample_num=self.sample_num)
+
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + ".inter.user.json"), 'r') as f:
-            self.user_inters = json.load(f)
-
-    def _process_data(self):
-        search_data = []
-        for iid in self.user_inters.keys():
-            users = self.user_inters[iid]
-            for i in range(1, len(users)):
-                one_data = {}
-                one_data['item'] = iid
-                one_data['user'] = str(users[i])
-                history = users[:i]
-
-                if len(history) > self.max_his_len:
-                    history = history[-self.max_his_len:]
-
-                one_data['users'] = ''
-                for user in history:
-                    one_data['users'] = one_data['users'] + str(user) + ','
-                one_data['users'] = one_data['users'][:-1]
-
-                search_data.append(one_data)
-
-        if self.sample_num > 0:
-            all_idx = range(len(search_data))
-            sample_idx = np.random.choice(all_idx, self.sample_num, replace = False)
-            search_data = np.array(search_data)[sample_idx].tolist()
-
-        return search_data
+        self.user_inters = load_table(os.path.join(self.data_path, self.dataset + ".inter.user.json"))
 
     def __len__(self):
         return len(self.search_data) * self.prompt_sample_num
 
     def __getitem__(self, index):
         idx = index // self.prompt_sample_num
-        d = self.search_data[idx]
+        iid, user, history = self.search_data[idx]
 
         prompt_id = random.randint(0, len(self.prompts) - 1)
         prompt = self.prompts[prompt_id]
@@ -225,9 +196,9 @@ class UserSearchDataset(BaseDataset):
             input_ids = input,
             labels = output,
             inters = 'placeholder',
-            item = d['item'], 
-            users = d['users'],
-            user = d['user'],
+            item = iid,
+            users = ",".join(map(str, history)),
+            user = user,
             task = 'usersearch'
         )
 
@@ -251,7 +222,7 @@ class SeqRecDataset(BaseDataset):
         self._load_data()
         
         if self.mode == 'train':
-            self.inter_data = self._process_train_data()
+            self.inter_data = HistoryWindows(self.inters, self.max_his_len, holdout=2)
             # self.inter_data = self.inter_data[:10]
         elif self.mode == 'valid':
             self.sample_valid = args.sample_valid
@@ -266,29 +237,8 @@ class SeqRecDataset(BaseDataset):
             raise NotImplementedError
 
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + ".inter.json"), 'r') as f:
-            self.inters = json.load(f)
+        self.inters = load_table(os.path.join(self.data_path, self.dataset + ".inter.json"))
 
-    def _process_train_data(self):
-        inter_data = []
-        for uid in self.inters:
-            items = self.inters[uid][:-2]
-            for i in range(1, len(items)):
-                one_data = dict()
-                one_data['user'] = uid
-                one_data['item'] = str(items[i])
-                history = items[:i]
-                if self.max_his_len > 0:
-                    history = history[-self.max_his_len:]
-                one_data['inters'] = ''
-                for item in history:
-                    one_data['inters'] = one_data['inters'] + str(item) + ','
-                one_data['inters'] = one_data['inters'][:-1]
-
-                inter_data.append(one_data)
-
-        return inter_data
-    
     def _process_valid_data(self):
         inter_data = []
         for uid in self.inters:
@@ -308,15 +258,13 @@ class SeqRecDataset(BaseDataset):
         return inter_data
 
     def _process_test_data(self):
-        with open(self.index_file, 'r') as f:
-            self.indices = json.load(f)
+        self.indices = load_table(self.index_file)
         self.remapped_inters = dict()
         for uid, items in self.inters.items():
             new_items = ["".join(self.indices[str(i)]) for i in items]
             self.remapped_inters[uid] = new_items
 
-        with open(self.user_index_file, 'r') as f:
-            self.user_indices = json.load(f)
+        self.user_indices = load_table(self.user_index_file)
         self.remapped_users = dict()
         for uid in self.inters:
             new_user= ''.join(self.user_indices[uid])
@@ -415,11 +363,11 @@ class SeqRecDataset(BaseDataset):
             return self.valid_text_data[index]
 
         idx = index // self.prompt_sample_num
-        d = self.inter_data[idx]
 
         if self.mode == 'train':
             prompt_id = random.randint(0, len(self.prompts) - 1)
         elif self.mode == 'test':
+            d = self.inter_data[idx]
             prompt_id = self.prompt_id
             prompt = self.prompts[prompt_id]
             instruction = prompt["instruction"].format(**d)
@@ -430,11 +378,13 @@ class SeqRecDataset(BaseDataset):
             # return dict(input_ids = input, labels = output, inters = d['inters'], item = d['item'], task = 'seqrec')
 
         prompt = self.prompts[prompt_id]
+        uid, item, history = self.inter_data[idx]
 
         input = sft_prompt.format(instruction = prompt["instruction"], response = "")
         output = sft_prompt.format(instruction = prompt["instruction"], response = prompt["response"])
 
-        return dict(input_ids = input, labels = output, inters = d['inters'], item = d['item'], user = d['user'],  task = 'seqrec', users = 'placeholder')
+        return dict(input_ids=input, labels=output, inters=','.join(map(str, history)),
+                    item=item, user=uid, task='seqrec', users='placeholder')
 
 # itemsearch & query2item
 class ItemSearchDataset(BaseDataset):
@@ -454,8 +404,7 @@ class ItemSearchDataset(BaseDataset):
         self.search_data = self._process_data()
 
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + ".user.json"), 'r') as f:
-            self.user_info = json.load(f)
+        self.user_info = load_table(os.path.join(self.data_path, self.dataset + ".user.json"))
 
     def _process_data(self):
         search_data = []
@@ -527,7 +476,7 @@ class ItemSearchDataset(BaseDataset):
     def __getitem__(self, index):
         idx = index // self.prompt_sample_num
 
-        d = self.search_data[idx]
+        d = self.search_data[idx].copy()
         if self.mode == 'train':
             prompt_id = random.randint(0, len(self.prompts) - 1)
         elif self.mode == 'test':
@@ -579,7 +528,7 @@ class FusionSeqRecDataset(BaseDataset):
 
         # load data
         if self.mode == 'train':
-            self.inter_data = self._process_train_data()
+            self.inter_data = HistoryWindows(self.inters, self.max_his_len, holdout=2, sample_num=self.sample_num)
         elif self.mode == 'valid':
             self.sample_valid = args.sample_valid
             self.valid_prompt_id = args.valid_prompt_id
@@ -591,45 +540,8 @@ class FusionSeqRecDataset(BaseDataset):
             raise NotImplementedError
 
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + ".inter.json"), 'r') as f:
-            self.inters = json.load(f)
-        with open(os.path.join(self.data_path, self.dataset + ".item.json"), 'r') as f:
-            self.item_feat = json.load(f)
-
-    def _process_train_data(self):
-
-        inter_data = []
-        for uid in self.inters:
-            items = self.inters[uid][:-2]
-            for i in range(1, len(items)):
-                one_data = dict()
-                one_data["item"] = str(items[i])
-                one_data['user'] = uid
-                one_data["title"] = self.item_feat[str(items[i])]["title"].strip().strip(".!?,;:`")
-                one_data["title"] = one_data["title"].replace('{','').replace('}','')
-                one_data["description"] = self.item_feat[str(items[i])]["description"]
-                one_data["description"] = one_data["description"].replace('{','').replace('}','')
-
-                history = items[:i]
-                if self.max_his_len > 0:
-                    history = history[-self.max_his_len:]
-                
-                one_data['inters'] = ''
-                for item in history:
-                    one_data['inters'] = one_data['inters'] + str(item) +','
-                one_data['inters'] = one_data['inters'][:-1]
-
-                inter_titles = ["\"" + self.item_feat[str(j)]["title"].strip().strip(".!?,;:`").replace('{','').replace('}','') + "\"" for j in history]
-                one_data["inter_titles"] = self.his_sep.join(inter_titles)
-
-                inter_data.append(one_data)
-
-        if self.sample_num > 0:
-            all_inter_idx = range(len(inter_data))
-            sample_idx = np.random.choice(all_inter_idx, self.sample_num, replace=False)
-            inter_data = np.array(inter_data)[sample_idx].tolist()
-
-        return inter_data
+        self.inters = load_table(os.path.join(self.data_path, self.dataset + ".inter.json"))
+        self.item_feat = load_table(os.path.join(self.data_path, self.dataset + ".item.json"))
 
     def _process_valid_data(self):
         inter_data = []
@@ -774,15 +686,26 @@ class FusionSeqRecDataset(BaseDataset):
             return self.valid_text_data[index]
 
         idx = index // self.prompt_sample_num
-        d = self.inter_data[idx]
 
         if self.mode == 'train':
             prompt_id = random.randint(0, len(self.prompts) - 1)
+            uid, item, history = self.inter_data[idx]
+            d = dict(user=uid, item=item)
+            if self.task == 'intertitles2item':
+                titles = [self.item_feat[str(i)]["title"].strip().strip(".!?,;:`") for i in history]
+                d['inter_titles'] = self.his_sep.join('"' + t.replace('{', '').replace('}', '') + '"' for t in titles)
+            else:
+                d['inters'] = ','.join(map(str, history))
+                if self.task == 'inters2title':
+                    title = self.item_feat[item]['title'].strip().strip(".!?,;:`")
+                    d['title'] = title.replace('{', '').replace('}', '')
+                else:
+                    d['description'] = self.item_feat[item]['description'].replace('{', '').replace('}', '')
         elif self.mode == 'test':
+            d = self.inter_data[idx]
             prompt_id = self.prompt_id
 
         prompt = self.prompts[prompt_id]
-
         if self.task == 'inters2title':
             input = sft_prompt.format(instruction = prompt['instruction'], response = "")
             response = prompt['response'].format(title = d['title'])
@@ -817,10 +740,8 @@ class PreferenceObtainDataset(BaseDataset):
         self.preference_data = self._process_data()
 
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + ".user.json"), 'r') as f:
-            self.user_info = json.load(f)
-        with open(os.path.join(self.data_path, self.dataset + ".inter.json"), 'r') as f:
-            self.inters = json.load(f)
+        self.user_info = load_table(os.path.join(self.data_path, self.dataset + ".user.json"))
+        self.inters = load_table(os.path.join(self.data_path, self.dataset + ".inter.json"))
 
     def _process_data(self):
         preference_data = []
@@ -870,7 +791,7 @@ class PreferenceObtainDataset(BaseDataset):
 
         idx = index // self.prompt_sample_num
 
-        d = self.preference_data[idx]
+        d = self.preference_data[idx].copy()
         prompt_id = random.randint(0, len(self.prompts) - 1)
 
         prompt = self.prompts[prompt_id]
@@ -898,13 +819,12 @@ class ItemFeatDataset(BaseDataset):
         self.feat_data = self._process_data()
 
     def _load_data(self):
-        with open(os.path.join(self.data_path, self.dataset + ".item.json"), 'r') as f:
-            self.item_feat = json.load(f)
+        self.item_feat = load_table(os.path.join(self.data_path, self.dataset + ".item.json"))
 
     def _process_data(self):
         feat_data = []
         for iid in self.item_feat:
-            feat = self.item_feat[iid]
+            feat = self.item_feat[iid].copy()
             feat["item"] = iid
             feat["title"] = feat["title"].strip().strip(".!?,;:`")
             feat["title"] = feat["title"].replace('{','').replace('}','')
@@ -972,10 +892,8 @@ class SeqRecTestDataset(BaseDataset):
 
     def _load_data(self):
 
-        with open(os.path.join(self.data_path, self.dataset + ".inter.json"), 'r') as f:
-            self.inters = json.load(f)
-        with open(os.path.join(self.data_path, self.dataset + self.index_file), 'r') as f:
-            self.indices = json.load(f)
+        self.inters = load_table(os.path.join(self.data_path, self.dataset + ".inter.json"))
+        self.indices = load_table(os.path.join(self.data_path, self.dataset + self.index_file))
 
 
     def _remap_items(self):

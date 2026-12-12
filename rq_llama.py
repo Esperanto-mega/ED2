@@ -1,5 +1,4 @@
 import os
-import json
 import re
 import wandb
 import torch
@@ -19,7 +18,11 @@ from peft import (
 from index.models import *
 from index.models.rqvae import RQVAE
 from response_loss import ResponseLlamaForCausalLM
+from dataset_utils import load_table
 
+
+ITEM_PREFIX = ['<a-{}>', '<b-{}>', '<c-{}>', '<d-{}>', '<e-{}>']
+USER_PREFIX = ['<z-{}>', '<y-{}>', '<x-{}>', '<w-{}>', '<v-{}>']
 
 TASK_FIELDS = {
     'seqrec': ('inters', 'item', 'user'),
@@ -35,6 +38,23 @@ TASK_FIELDS = {
     'user2pref': ('user',),
     'pref2user': ('user',),
 }
+
+
+def build_rqvae(config):
+    args = config.args
+    return RQVAE(
+        in_dim = config.hidden_size,
+        num_emb_list = args['num_emb_list'],
+        e_dim = args['e_dim'],
+        layers = args['layers'],
+        dropout_prob = args['dropout_prob'],
+        bn = args['bn'],
+        loss_type = args['loss_type'],
+        quant_loss_weight = args['quant_loss_weight'],
+        kmeans_init = args['kmeans_init'],
+        kmeans_iters = args['kmeans_iters'],
+        sk_epsilons = args['sk_epsilons'],
+        sk_iters = args['sk_iters'])
 
 
 def alignment_loss(aligned, texts, groups):
@@ -73,17 +93,18 @@ class LlamaWithRQ(LlamaPreTrainedModel):
         tokenizer.pad_token_id = 0
 
         item_tokens = []
-        prefix = ['<a-{}>','<b-{}>','<c-{}>','<d-{}>','<e-{}>']
+        prefix = ITEM_PREFIX
         for i in range(len(args['num_emb_list'])):
             item_tokens.extend([prefix[i].format(int(x)) for x in range(args['num_emb_list'][i])])
         self.prefix = prefix
 
         user_tokens = []
-        user_prefix = ['<z-{}>','<y-{}>','<x-{}>','<w-{}>','<v-{}>']
+        user_prefix = USER_PREFIX
         for i in range(len(args['num_emb_list'])):
             user_tokens.extend([user_prefix[i].format(int(x)) for x in range(args['num_emb_list'][i])])
         self.user_prefix = user_prefix
 
+        self.base_vocab_size = len(tokenizer)
         tokenizer.add_tokens(item_tokens)
         tokenizer.add_tokens(user_tokens)
         config.vocab_size = len(tokenizer)
@@ -120,41 +141,13 @@ class LlamaWithRQ(LlamaPreTrainedModel):
         self.model = llama_model
 
         item_json = os.path.join(args['data_path'], args['dataset'], args['dataset'] + ".item.json")
-        with open(item_json, 'r') as f:
-            self.item_texts = json.load(f)
+        self.item_texts = load_table(item_json)
 
         user_json = os.path.join(args['data_path'], args['dataset'], args['dataset'] + ".user.json")
-        with open(user_json, 'r') as f:
-            self.user_texts = json.load(f)
-            self.user_texts = self.user_texts['user_explicit_preference']
+        self.user_texts = load_table(user_json)['user_explicit_preference']
 
-        self.item_rqvae = RQVAE(
-            in_dim = config.hidden_size,
-            num_emb_list = args['num_emb_list'],
-            e_dim = args['e_dim'],
-            layers = args['layers'],
-            dropout_prob = args['dropout_prob'],
-            bn = args['bn'],
-            loss_type = args['loss_type'],
-            quant_loss_weight = args['quant_loss_weight'],
-            kmeans_init = args['kmeans_init'],
-            kmeans_iters = args['kmeans_iters'],
-            sk_epsilons = args['sk_epsilons'],
-            sk_iters = args['sk_iters'])
-
-        self.user_rqvae = RQVAE(
-            in_dim = config.hidden_size,
-            num_emb_list = args['num_emb_list'],
-            e_dim = args['e_dim'],
-            layers = args['layers'],
-            dropout_prob = args['dropout_prob'],
-            bn = args['bn'],
-            loss_type = args['loss_type'],
-            quant_loss_weight = args['quant_loss_weight'],
-            kmeans_init = args['kmeans_init'],
-            kmeans_iters = args['kmeans_iters'],
-            sk_epsilons = args['sk_epsilons'],
-            sk_iters = args['sk_iters'])
+        self.item_rqvae = build_rqvae(config)
+        self.user_rqvae = build_rqvae(config)
 
         # self.projector = nn.Linear(args['e_dim'], config.hidden_size)
         # self.item_projector = nn.Linear(args['e_dim'], config.hidden_size)
@@ -162,19 +155,20 @@ class LlamaWithRQ(LlamaPreTrainedModel):
         self.args = args
 
     @torch.no_grad()
-    def _encode_texts(self, entities):
+    def _encode_texts(self, entities, cache=True):
         # Cache tokenization only. LoRA weights and dropout change the embeddings.
+        tokens = self._text_tokens if cache else {}
         sequences = []
         for kind, key in entities:
-            if (kind, key) not in self._text_tokens:
+            if (kind, key) not in tokens:
                 if kind == 'item':
                     item = self.item_texts[key]
                     text = item['title'] + ' ' + item['description']
                 else:
                     text = ' '.join(self.user_texts[key])
                 ids = self.tokenizer(text, truncation=True).input_ids
-                self._text_tokens[kind, key] = torch.tensor(ids, dtype=torch.int32)
-            sequences.append(self._text_tokens[kind, key])
+                tokens[kind, key] = torch.tensor(ids, dtype=torch.int32)
+            sequences.append(tokens[kind, key])
 
         order = sorted(range(len(sequences)), key=lambda i: len(sequences[i]))
         # Bound padded tokens per call by one full context, even for long descriptions.

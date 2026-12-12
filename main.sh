@@ -37,18 +37,11 @@ cd ..
 
 CKPT_PATH=$OUTPUT_DIR
 
-python generate_embeddings.py \
-    --ckpt_path $CKPT_PATH \
-    --item_save_path $CKPT_PATH/embeddings.item.tsv \
-    --user_save_path $CKPT_PATH/embeddings.user.tsv \
-    --device_map 0
-
 python generate_indices.py \
-    --ckpt_path $CKPT_PATH \
-    --item_data_path $CKPT_PATH/embeddings.item.tsv \
-    --user_data_path $CKPT_PATH/embeddings.user.tsv \
-    --save_path $CKPT_PATH \
-    --device_map 0
+    --ckpt_path "$CKPT_PATH" \
+    --save_path "$CKPT_PATH" \
+    --device_map 0 || exit 1
+REINDEX=$(python -c 'import json, sys; print(json.load(sys.stdin)["reindex"])' < "$CKPT_PATH/reindex.item.json") || exit 1
 
 export WANDB_MODE=disabled
 export CUDA_LAUNCH_BLOCKING=0
@@ -78,7 +71,7 @@ torchrun --nproc_per_node=8 fine-tune.py \
     --train_data_sample_num 0,0,0,0,0,0,0,0,0 \
     --index_file $CKPT_PATH/indices.item.json \
     --user_index_file $CKPT_PATH/indices.user.json \
-    --reindex 17 
+    --reindex "$REINDEX"
 
 cd convert
 nohup ./convert.sh $OUTPUT_DIR >convert.log 2>&1 &

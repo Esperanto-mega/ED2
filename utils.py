@@ -117,6 +117,8 @@ def parse_finetune_args(parser):
     parser.add_argument("--model_max_length", type=int, default=2048)
     parser.add_argument("--weight_decay", type=float, default=0.01)
 
+    parser.add_argument("--train_sid_rows_only", action="store_true",
+                        help="Freeze the original vocabulary rows of embed_tokens and lm_head")
     parser.add_argument("--lora_r", type=int, default=8)
     parser.add_argument("--lora_alpha", type=int, default=32)
     parser.add_argument("--lora_dropout", type=float, default=0.05)
@@ -274,6 +276,8 @@ def parse_train_args(parser):
     parser.add_argument("--model_max_length", type=int, default=2048)
     parser.add_argument("--weight_decay", type=float, default=0.01)
 
+    parser.add_argument("--train_sid_rows_only", action="store_true",
+                        help="Freeze the original vocabulary rows of embed_tokens and lm_head")
     parser.add_argument("--lora_r", type=int, default=8)
     parser.add_argument("--lora_alpha", type=int, default=32)
     parser.add_argument("--lora_dropout", type=float, default=0.05)
