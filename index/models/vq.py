@@ -78,7 +78,7 @@ class VectorQuantizer(nn.Module):
         d = -kappa * d
 
         logit = -d
-        prob = torch.softmax(logit)
+        prob = torch.softmax(logit, dim=-1)
         dist = Categorical(prob)
         indices = dist.sample()
 

@@ -45,6 +45,7 @@ rqllama = LlamaWithRQ.from_pretrained(args.ckpt_path, torch_dtype = torch.float1
 tokenizer = rqllama.tokenizer
 # PeftModelForCausalLM
 model = rqllama.model
+model.get_base_model().only_train_response = args.only_train_response
 device = rqllama.device
 
 postfix = '<p-{}>'
@@ -68,7 +69,7 @@ new_embeddings = re_index_emb(new_ids.to(device))
 model.model.model.embed_tokens.original_module.weight.data = torch.cat([model.model.model.embed_tokens.original_module.weight.data, new_embeddings], dim = 0)
 model.model.model.embed_tokens.modules_to_save.default.weight.data = torch.cat([model.model.model.embed_tokens.modules_to_save.default.weight.data, new_embeddings], dim = 0)
 
-new_lm_head = torch.randn(args.reindex, model.config.hidden_size, requires_grad = True).to(device)
+new_lm_head = torch.randn(args.reindex, model.config.hidden_size, dtype = model.model.lm_head.original_module.weight.dtype, device = device)
 # print('new_lm_head:',new_lm_head.requires_grad)
 # PeftModelForCausalLM -> LlamaForCausalLM
 model.model.lm_head.original_module.weight.data = torch.cat([model.model.lm_head.original_module.weight.data, new_lm_head], dim = 0)
