@@ -1,27 +1,85 @@
+<div align="center">
+
 # ED2
 
-**Unleash LLMs Potential for Sequential Recommendation by Coordinating Dual Dynamic Index Mechanism**
+**Unleash LLMs Potential for Sequential Recommendation**<br>
+**by Coordinating Dual Dynamic Index Mechanism**
 
-The Web Conference 2025 · Oral presentation
+*The Web Conference 2025 &nbsp;·&nbsp; Oral Presentation*
 
-ED2 learns semantic IDs (SIDs) for both items and users. Two residual quantizers turn text embeddings into token sequences. A language model then predicts the next item's SID from a user's interaction history.
+[**Dataset**](https://drive.google.com/drive/folders/1RcJ2M1l5zWPHYuGd9l5Gibcs5w5aI3y6) &nbsp;·&nbsp; [**ED2-Single**](https://huggingface.co/JayceAnova/Benchmark-Single/tree/main) &nbsp;·&nbsp; [**ED2-Dual**](https://huggingface.co/JayceAnova/Benchmark-Dual/tree/main)
 
-[Dataset](https://drive.google.com/drive/folders/1RcJ2M1l5zWPHYuGd9l5Gibcs5w5aI3y6) · [ED2-Single](https://huggingface.co/JayceAnova/Benchmark-Single/tree/main) · [ED2-Dual](https://huggingface.co/JayceAnova/Benchmark-Dual/tree/main) · [Citation](#citation)
+</div>
 
-<img width="2272" height="780" alt="ED2 architecture for joint user and item indexing" src="https://github.com/user-attachments/assets/ed9aeda2-c7ed-47bf-95ed-fb1622353931" />
+ED2 learns semantic IDs (SIDs) for **both users and items**. Two residual quantizers turn text embeddings into token sequences. A language model uses the user's interaction history to predict the next item's SID.
 
-This branch includes the P0 and P1 optimizations. The [Instruments pipeline](main.sh) uses the dual setup. ED2-Single omits user attributes and user-related fine-tuning tasks.
+<p align="center">
+  <img width="100%" alt="ED2 architecture for joint user and item indexing" src="https://github.com/user-attachments/assets/ed9aeda2-c7ed-47bf-95ed-fb1622353931" />
+</p>
 
-## Setup and CPU tests
+<div align="center">
 
-The offline tests use a tiny, locally initialized LLaMA and synthetic data. You can run them without pretrained weights or a GPU.
+[Results](#backbone-experiments) · [Quick start](#quick-start) · [Training](#training) · [Indexing](#indexing) · [Evaluation](#evaluation) · [Performance](#performance) · [Citation](#citation)
+
+</div>
+
+## Backbone experiments
+
+ED2 scores higher than LC-Rec on **all five metrics** for each backbone. LLaMA-3 achieves the highest scores, while Ministral shows the largest relative gain at **+68.49% on Hit@1**.
+
+<div align="center">
+
+| <sub>Metric</sub> | <sub>GPT-2 (124M)</sub> | <sub>Ministral (4B)</sub> | <sub>LLaMA-3 (8B)</sub> |
+| :--- | :---: | :---: | :---: |
+| <sub>**Hit@1**</sub> | **0.0178** <sup>+44.74%</sup> | **0.0661** <sup>+68.49%</sup> | **0.0715** <sup>+45.08%</sup> |
+| <sub>**Hit@5**</sub> | **0.0568** <sup>+11.32%</sup> | **0.0907** <sup>+24.43%</sup> | **0.1004** <sup>+27.41%</sup> |
+| <sub>**Hit@10**</sub> | **0.1006** <sup>+54.59%</sup> | **0.1093** <sup>+5.70%</sup> | **0.1181** <sup>+17.24%</sup> |
+| <sub>**NDCG<wbr>@5**</sub> | **0.0367** <sup>+18.94%</sup> | **0.0787** <sup>+42.16%</sup> | **0.0861** <sup>+33.70%</sup> |
+| <sub>**NDCG<wbr>@10**</sub> | **0.0506** <sup>+42.74%</sup> | **0.0833** <sup>+27.89%</sup> | **0.0919** <sup>+28.64%</sup> |
+
+<sub>Each cell shows the <b>ED2 score</b> and the reported relative gain over LC-Rec.</sub>
+
+</div>
+
+<details>
+<summary><strong>Baseline scores and model details</strong></summary>
+
+<div align="center">
+
+**LC-Rec baseline**
+
+| <sub>Metric</sub> | <sub>GPT-2 (124M)</sub> | <sub>Ministral (4B)</sub> | <sub>LLaMA-3 (8B)</sub> |
+| :--- | ---: | ---: | ---: |
+| <sub>**Hit@1**</sub> | 0.0123 | 0.0392 | 0.0493 |
+| <sub>**Hit@5**</sub> | 0.0510 | 0.0729 | 0.0788 |
+| <sub>**Hit@10**</sub> | 0.0651 | 0.1034 | 0.1007 |
+| <sub>**NDCG<wbr>@5**</sub> | 0.0309 | 0.0554 | 0.0644 |
+| <sub>**NDCG<wbr>@10**</sub> | 0.0354 | 0.0652 | 0.0714 |
+
+**Model configurations**
+
+| <sub>Backbone</sub> | <sub>Scale</sub> | <sub>Hidden size</sub> | <sub>Vocab size</sub> |
+| :--- | ---: | ---: | ---: |
+| **GPT-2** | 124M | 768 | 50,257 |
+| **Ministral** | 4B | 4,096 | 32,000 |
+| **LLaMA-3** | 8B | 4,096 | 128,256 |
+
+</div>
+
+Scores are shown to four decimal places. Recomputing gains from these rounded values can give slightly different percentages from the [original results table](https://github.com/user-attachments/assets/db633259-4187-4e0e-9447-f60f93596c2e).
+
+</details>
+
+## Quick start
+
+The offline tests build a tiny LLaMA locally and use synthetic data. You can run them without pretrained weights or a GPU.
 
 ```bash
 git clone --branch codex/ed2-p1-performance https://github.com/Esperanto-mega/ED2.git
 cd ED2
 ```
 
-The CPU tests were run with Python 3.10 and PyTorch 2.5.1. Install PyTorch for your hardware, then run these commands from the repository root.
+Install PyTorch for your hardware, then run the following from the repository root. We tested this setup with **Python 3.10** and **PyTorch 2.5.1**.
 
 ```bash
 python -m pip install transformers==4.45.2 peft==0.13.2 accelerate==1.0.1 \
@@ -29,13 +87,15 @@ python -m pip install transformers==4.45.2 peft==0.13.2 accelerate==1.0.1 \
 python -m unittest discover -s tests -v
 ```
 
-For GPU training, also install DeepSpeed (`python -m pip install deepspeed`) in your CUDA environment. The launcher uses [ZeRO stage 2 with FP16](config/ds_z2_fp16.json). Distributed evaluation uses NCCL.
+For GPU training, install DeepSpeed (`python -m pip install deepspeed`) in your CUDA environment. The launcher uses [ZeRO stage 2 with FP16](config/ds_z2_fp16.json). Distributed evaluation uses NCCL.
 
-## Run the Instruments pipeline
+## Training
 
-### 1. Prepare the data and weights
+The [Instruments pipeline](main.sh) uses **ED2-Dual**. ED2-Single omits user attributes and user-related fine-tuning tasks.
 
-Place the downloaded JSON files under `data/Instruments/`. Copy the reverse interaction history included in this repository into the same directory.
+### 1. Prepare the data
+
+Place the downloaded JSON files under `data/Instruments/`. Copy the reverse interaction history from this repository into the same directory.
 
 ```bash
 mkdir -p data/Instruments
@@ -43,18 +103,26 @@ cp -n Instruments.inter.user.json data/Instruments/
 ```
 
 | File | Expected contents |
-| --- | --- |
+| :--- | :--- |
 | `Instruments.item.json` | Item ID → `title` and `description` |
 | `Instruments.user.json` | `user_explicit_preference[uid]` holds a list of strings. Each `user_vague_intention.train[uid]` entry needs `item`, `inters` and `querys` (at least two strings) |
 | `Instruments.inter.json` | User ID → chronological list of item IDs |
 | [`Instruments.inter.user.json`](Instruments.inter.user.json) | Item ID → ordered list of user IDs for UserSearch |
 
-Set the paths in [`main.sh`](main.sh). `BASE_MODEL` defaults to `./llama-7b` and must contain a Hugging Face LLaMA checkpoint and tokenizer. Keep the base model and data accessible at the paths recorded during training. Reloading a joint checkpoint also reads them.
+### 2. Set the model paths
 
-`ITEM_MODEL` and `USER_MODEL` each point to an initial RQ-VAE checkpoint containing a `state_dict`. The example uses `./best_collision_model.pth` for both. The input width must match the backbone's hidden size. The [default configuration](utils.py) uses four codebooks of 256 entries each and a code dimension of 32.
+Configure these variables in [`main.sh`](main.sh). Keep the base model and dataset at their recorded paths so the joint checkpoint can reload them.
+
+| Variable | Default | Required input |
+| :--- | :--- | :--- |
+| `BASE_MODEL` | `./llama-7b` | Hugging Face LLaMA checkpoint and tokenizer |
+| `ITEM_MODEL` | `./best_collision_model.pth` | Item RQ-VAE checkpoint with a `state_dict` |
+| `USER_MODEL` | `./best_collision_model.pth` | User RQ-VAE checkpoint with a `state_dict` |
+
+Each RQ-VAE's input width must match the backbone's hidden size. The [default configuration](utils.py) uses four codebooks of 256 entries each and a code dimension of 32.
 
 <details>
-<summary>Preparing RQ-VAE checkpoints from embeddings</summary>
+<summary><strong>Prepare RQ-VAE checkpoints from embeddings</strong></summary>
 
 The standalone [RQ-VAE training example](index/run.sh) needs two adjustments before running it from `index/`.
 
@@ -65,30 +133,63 @@ The trainer writes `best_collision_model.pth` under a timestamped directory.
 
 </details>
 
-### 2. Train, index, fine-tune and evaluate
+### 3. Run the pipeline
 
-The launcher uses eight GPUs for training and evaluation and GPU 0 for indexing. Adjust each `--nproc_per_node` value for your machine. If you change datasets or base models, update the repeated assignments in later stages too. Each task in `--tasks` needs a corresponding entry in both `--train_prompt_sample_num` and `--train_data_sample_num`.
+The launcher uses **eight GPUs** for training and evaluation and **GPU 0** for indexing. Adjust each `--nproc_per_node` value for your machine.
 
 ```bash
 bash -e main.sh
 ```
 
-| Stage | What runs | Default output |
-| --- | --- | --- |
-| Joint training | [`pre-train.py`](pre-train.py) trains the language model adapters and both RQ-VAEs on 12 tasks | Joint checkpoint and tokenizer in `./Instruments/` |
-| Indexing | [`generate_indices.py`](generate_indices.py) encodes texts in batches and sends pooled vectors directly to the quantizers | `indices.item.json`, `indices.user.json` and `reindex.item.json` in `./Instruments/` |
-| Supervised fine-tuning | [`fine-tune.py`](fine-tune.py) adds item collision suffixes and trains on nine tasks | PEFT adapter and tokenizer in `./Instruments/finetune/` |
-| Sequential recommendation | [`evaluate-finetuned.py`](evaluate-finetuned.py) runs 10 beams across all 17 SeqRec prompts | `./Instruments/finetune/eval_result.json` |
+All paths in the output column are relative to `./Instruments/`.
 
-The ZeRO-2 pipeline reads the Trainer outputs directly. The background `convert.sh` calls are optional. They may fail on a fresh checkout because the script lacks execute permission and resolves relative paths from `convert/`.
+| Stage | Entry point | Output |
+| :--- | :--- | :--- |
+| **Joint training** · 12 tasks | [`pre-train.py`](pre-train.py) | Joint checkpoint and tokenizer |
+| **Indexing** · users and items | [`generate_indices.py`](generate_indices.py) | `indices.item.json`, `indices.user.json`, `reindex.item.json` |
+| **Fine-tuning** · 9 tasks | [`fine-tune.py`](fine-tune.py) | PEFT adapter and tokenizer in `finetune/` |
+| **Evaluation** · 17 prompts | [`evaluate-finetuned.py`](evaluate-finetuned.py) | `finetune/eval_result.json` |
 
-**Keep the generated indices with the fine-tuned adapter.** The [quantizer](index/models/vq.py) samples codes, so regenerating indices can change the IDs.
+<details>
+<summary><strong>Customize the launcher and check intermediate outputs</strong></summary>
 
-If three items share a code, their suffixes are `<p-0>`, `<p-1>` and `<p-2>`. When this is the largest group, `reindex.item.json` stores the count `3` and the launcher passes `--reindex 3`. Older files stored the largest suffix number, which is one less than the count.
+- If you change datasets or base models, update the repeated assignments in later stages too.
+- Each task in `--tasks` needs a corresponding entry in both `--train_prompt_sample_num` and `--train_data_sample_num`.
+- The ZeRO-2 pipeline reads the Trainer outputs directly. The background `convert.sh` calls are optional. They may fail on a fresh checkout because the script lacks execute permission and resolves relative paths from `convert/`.
 
-## Evaluate an existing adapter on one GPU
+</details>
 
-Use the original base model, the fine-tuned directory and the indices from the same run. This example evaluates prompt 0 and writes a separate results file.
+## Indexing
+
+> [!IMPORTANT]
+> **Keep both index files with the fine-tuned adapter.** The [quantizer](index/models/vq.py) samples codes. Rebuilding the indices can change which IDs the adapter sees.
+
+The pipeline builds both indices automatically. To index a joint checkpoint separately before fine-tuning, choose a fresh output directory.
+
+```bash
+python generate_indices.py --ckpt_path ./Instruments --save_path ./new-indices --device_map 0
+```
+
+For a new fine-tuning run, use the files in `./new-indices/`.
+
+| Fine-tuning argument | Value |
+| :--- | :--- |
+| `--index_file` | `./new-indices/indices.item.json` |
+| `--user_index_file` | `./new-indices/indices.user.json` |
+| `--reindex` | The `reindex` count in `./new-indices/reindex.item.json` |
+
+<details>
+<summary><strong>Collision suffixes and existing TSV embeddings</strong></summary>
+
+**Collision suffixes.** If three items share a code, their suffixes are `<p-0>`, `<p-1>` and `<p-2>`. When this is the largest group, `reindex.item.json` stores the count `3` and the launcher passes `--reindex 3`. Older files stored the largest suffix number, which is one less than the count.
+
+**TSV support.** To reuse existing embeddings, add both `--item_data_path` and `--user_data_path` to the indexing command with paths to headerless TSV files. This loads the RQ encoders and quantizers directly, skipping LLaMA. [`generate_embeddings.py`](generate_embeddings.py) supports TSV export with `--item_save_path` and `--user_save_path`.
+
+</details>
+
+## Evaluation
+
+To evaluate an existing adapter on **one GPU**, use the original base model, fine-tuned directory and indices from the same run. This example evaluates prompt 0 and writes a separate results file.
 
 ```bash
 RUN=./Instruments
@@ -100,46 +201,32 @@ python evaluate-finetuned.py \
     --results_file "$RUN/finetune/eval_prompt0.json"
 ```
 
-Use `--test_prompt_ids all` to match the launcher's prompt coverage. The results include Hit@1/5/10 and NDCG@5/10 for each prompt, plus the mean, minimum and maximum across prompts.
+Use `--test_prompt_ids all` to match the launcher's **17 SeqRec prompts** and keep `--num_beams 10`. The output contains Hit@1/5/10 and NDCG@5/10 for each prompt, plus the mean, minimum and maximum across prompts.
 
-## Build indices separately
+## Performance
 
-For a joint checkpoint, run the following before fine-tuning. A separate output directory keeps existing indices intact.
+This branch includes the P0 and P1 optimizations.
 
-```bash
-python generate_indices.py --ckpt_path ./Instruments --save_path ./new-indices --device_map 0
-```
+| Area | How it works |
+| :--- | :--- |
+| **Joint training** | [Text encoding](rq_llama.py) groups similar lengths under a token budget and caches token IDs. Each forward pass recomputes embeddings with the current model. SID tokens are inserted on device. |
+| **Language modeling** | Both training commands enable [`--only_train_response`](response_loss.py). The decoder sees the full prompt. Only positions predicting supervised tokens pass through the full vocabulary projection. |
+| **Dataset memory** | Tasks in each process [share source tables](dataset_utils.py). SeqRec, FusionSeqRec and UserSearch build training histories on demand, trading some per-example CPU work for lower memory use. |
+| **Indexing** | The default path loads the joint model once and sends pooled vectors directly to the quantizers, skipping intermediate embedding files. |
+| **Beam search** | [Evaluation](evaluate.py) shares the prompt KV cache through the penultimate token. Only the suffix follows beam reordering. Attention still creates temporary dense tensors for each layer. |
+| **Distributed metrics** | Each rank processes a disjoint shard. One reduction per prompt combines counts and metric sums, including uneven final shards. |
 
-To use this output for a new fine-tuning run, point `--index_file` and `--user_index_file` at the new JSON files and pass the `reindex` count from `./new-indices/reindex.item.json`.
+### Optional vocabulary freezing
 
-To reuse existing embeddings, add both `--item_data_path` and `--user_data_path` to the indexing command with paths to headerless TSV files. This loads the RQ encoders and quantizers directly, skipping LLaMA. [`generate_embeddings.py`](generate_embeddings.py) supports TSV export with `--item_save_path` and `--user_save_path`.
+Add [`--train_sid_rows_only`](sid_rows.py) to either training command to freeze the original rows of `embed_tokens` and `lm_head`. Within those tables, only the added rows need gradients and optimizer state. LoRA training continues.
 
-## Training and inference costs
-
-| Area | Behavior in this branch |
-| --- | --- |
-| Joint training | [Text encoding](rq_llama.py) groups similar lengths under a token budget and caches token IDs. Each forward pass recomputes embeddings with the current model. SID tokens are inserted on device. |
-| Language modeling | Both training commands in `main.sh` enable [`--only_train_response`](response_loss.py). The decoder sees the full prompt. Only positions predicting supervised tokens pass through the full vocabulary projection. |
-| Dataset memory | Tasks in each process [share source tables](dataset_utils.py). SeqRec, FusionSeqRec and UserSearch build training histories on demand, trading some per-example CPU work for lower memory use. |
-| Indexing | The default path loads the joint model once and skips intermediate embedding files. |
-| Beam search | [Evaluation](evaluate.py) shares the prompt KV cache through the penultimate token. Only the suffix follows beam reordering. Attention still creates temporary dense tensors for each layer. |
-| Distributed metrics | Each rank processes a disjoint shard. One reduction per prompt combines counts and metric sums, including uneven final shards. |
-
-**Optional vocabulary freezing.** Add [`--train_sid_rows_only`](sid_rows.py) to either training command to freeze the original rows of `embed_tokens` and `lm_head`. Within those tables, only the added rows need gradients and optimizer state. LoRA training continues. For a hidden size of 4,096 with 32,000 original tokens and 2,048 SID tokens, this reduces the trainable parameter count in the two tables from 278.9 million to 16.8 million before adding collision suffixes.
+For a hidden size of 4,096 with 32,000 original tokens and 2,048 SID tokens, the two tables go from **278.9 million to 16.8 million trainable parameters** before adding collision suffixes.
 
 The option defaults to off because freezing the vocabulary can affect text generation. Checkpoints still contain full tables. Keep the same setting when restoring optimizer state.
 
-**Comparing runs.** The `usersearch`, `user2pref` and `pref2user` fine-tuning tasks now insert each example's actual IDs and preferences into the templates. The CPU tests cover gradients, checkpoint reloads, index generation and ordered beam results. End-to-end LLaMA-7B throughput, peak GPU memory and recommendation quality still require a GPU run.
+### Comparing runs
 
-## Backbone experiments
-
-| LLM Backbone | Scale | Hidden Dim | Vocab Size |
-|--------------|-------|------------|------------|
-| GPT-2        | 124M  | 768        | 50257      |
-| Ministral    | 3B    | 4096       | 32000      |
-| LLaMA-3      | 8B    | 4096       | 128256     |
-
-<img width="835" alt="Backbone experiment results" src="https://github.com/user-attachments/assets/db633259-4187-4e0e-9447-f60f93596c2e" />
+The `usersearch`, `user2pref` and `pref2user` fine-tuning tasks now insert each example's actual IDs and preferences into the templates. The CPU tests cover gradients, checkpoint reloads, index generation and ordered beam results. Measuring end-to-end LLaMA-7B throughput, peak GPU memory and recommendation quality on this branch still requires a GPU run.
 
 ## Citation
 
@@ -151,3 +238,12 @@ The option defaults to off because freezing the vocabulary can affect text gener
   year={2025}
 }
 ```
+
+---
+
+<div align="center">
+
+If you find **ED2** useful, please [give the repository a star](https://github.com/Esperanto-mega/ED2) ⭐<br>
+For questions or suggestions, [open an issue](https://github.com/Esperanto-mega/ED2/issues) or email the authors at [Junmay.yin@connect.polyu.hk](mailto:Junmay.yin@connect.polyu.hk).
+
+</div>
