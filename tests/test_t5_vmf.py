@@ -9,7 +9,7 @@ from t5_vmf import sample_vmf
 
 
 class VonMisesFisherTest(unittest.TestCase):
-    def test_near_zero_centroid_keeps_only_direct_word_gradient(self):
+    def test_near_zero_centroid_has_bounded_gradient(self):
         torch.manual_seed(57)
         level = VariationalLevel(2, 64)
         with torch.no_grad():
@@ -18,9 +18,41 @@ class VonMisesFisherTest(unittest.TestCase):
         words.sum().backward()
         count = codes.eq(0).sum().item()
         self.assertGreater(count, 0)
-        # The near-zero word can still learn via reconstruction. Its undefined
-        # direction must not add a large gradient through the sampled logits.
-        torch.testing.assert_close(level.embedding.weight.grad[0], torch.full((64,), float(count)))
+        grad = level.embedding.weight.grad[0]
+        self.assertTrue(grad.isfinite().all())
+        self.assertGreater(grad.norm(), 0.)
+        self.assertLess(grad.abs().max(), 2 * len(words))
+
+    def test_nearest_word_preserves_radius_and_zero_residual(self):
+        level = VariationalLevel(4, 64)
+        x, y = torch.eye(64)[:2]
+        with torch.no_grad():
+            level.embedding.weight.copy_(torch.stack([10 * x, x, 2 * y, -0.1 * x]))
+        # The first two words have identical directions but distinct radii.
+        residual = torch.stack([x, 8 * x, 0.2 * x + 1.8 * y])
+        _, codes = level(residual, sample=False)
+        self.assertEqual(codes.tolist(), [1, 0, 2])
+
+        for sample in (False, True):
+            tiny = torch.stack([0 * x, 1e-7 * x, 1e-5 * y]).requires_grad_()
+            words, codes = level(tiny, sample=sample)
+            self.assertEqual(codes.tolist(), [3, 3, 3])
+            if sample:
+                words.sum().backward()
+                self.assertTrue(tiny.grad.isfinite().all())
+                self.assertTrue(level.embedding.weight.grad.isfinite().all())
+
+        with torch.no_grad():
+            level.embedding.weight[2:].zero_()
+        for sample in (False, True):
+            level.zero_grad(set_to_none=True)
+            words, codes = level(torch.zeros(16, 64), sample=sample)
+            self.assertTrue(words.eq(0).all())
+            self.assertTrue(codes.eq(2).all())
+            words.sum().backward()
+            grad = level.embedding.weight.grad
+            self.assertTrue(grad.isfinite().all())
+            self.assertTrue(grad[2].eq(16).all())
 
     def test_hvqae_samples_in_training_and_exports_by_residual_argmax(self):
         torch.manual_seed(22)
@@ -38,7 +70,7 @@ class VonMisesFisherTest(unittest.TestCase):
             # Identity mean heads at initialization. Recompute without the sampler.
             table = level.embedding.weight.detach()
             self.assertEqual(table.shape, (16, 64))
-            code = (F.normalize(residual) @ F.normalize(table).T).argmax(1)
+            code = torch.cdist(residual, table).argmin(1)
             expected.append(code)
             residual = residual - table[code]
         expected = torch.stack(expected, dim=1)

@@ -36,8 +36,16 @@ class VariationalLevel(nn.Module):
             kappa = residual.size(1) * (F.softplus(self.concentration(residual)) + 1e-4)
             mu = sample_vmf(mu, kappa)
 
+        # Score actual codewords in the same space as the residual K-means fit.
+        # Expand -||r * mu - word||², omitting the constant shared by all words.
         words = self.embedding.weight
-        logits = 16. * (mu @ unit_direction(words).T)
+        radius = residual.norm(dim=1, keepdim=True)
+        norm2 = words.square().sum(dim=1)
+        logits = 16. * (radius * (mu @ words.T) - 0.5 * norm2) / radius.square().clamp_min(1e-4)
+        # No direction remains after exact reconstruction. Choose the smallest
+        # available correction in both modes, breaking ties by codebook order.
+        other = torch.arange(len(words), device=words.device) != norm2.argmin()
+        logits = logits.masked_fill((radius <= 1e-5) & other, -torch.inf)
         if sample:
             # Exact categorical draw in the forward pass, soft gradient in backward.
             assignment = F.gumbel_softmax(logits, hard=True)
