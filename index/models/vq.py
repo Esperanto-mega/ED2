@@ -15,6 +15,7 @@ class VectorQuantizer(nn.Module):
         self.beta = beta
         self.kmeans_init = kmeans_init
         self.kmeans_iters = kmeans_iters
+        self.use_nearest = False
         self.sk_epsilon = sk_epsilon
         self.sk_iters = sk_iters
 
@@ -69,20 +70,19 @@ class VectorQuantizer(nn.Module):
         if not self.initted and self.training:
             self.init_emb(latent)
 
-        kappa = self.vmf(latent)
-
         # Calculate the L2 Norm between latent and Embedded weights
         d = torch.sum(latent**2, dim=1, keepdim=True) + \
             torch.sum(self.embedding.weight**2, dim=1, keepdim=True).t()- \
             2 * torch.matmul(latent, self.embedding.weight.t())
-        d = -kappa * d
-
-        logit = -d
-        prob = torch.softmax(logit, dim=-1)
-        dist = Categorical(prob)
-        indices = dist.sample()
-
-        # indices = torch.argmin(d, dim=-1)
+        if self.use_nearest:
+            indices = d.argmin(dim=-1)
+        else:
+            kappa = self.vmf(latent)
+            d = -kappa * d
+            logit = -d
+            prob = torch.softmax(logit, dim=-1)
+            dist = Categorical(prob)
+            indices = dist.sample()
 
         x_q = self.embedding(indices).view(x.shape)
 

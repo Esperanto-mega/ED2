@@ -19,9 +19,59 @@ ED2 learns semantic IDs (SIDs) for **both users and items**. Two residual quanti
 
 <div align="center">
 
-[Results](#backbone-experiments) · [Quick start](#quick-start) · [Training](#training) · [Indexing](#indexing) · [Evaluation](#evaluation) · [Performance](#performance) · [Citation](#citation)
+[ED2-T5](#ed2-t5) · [Results](#backbone-experiments) · [Quick start](#quick-start) · [Training](#training) · [Indexing](#indexing) · [Evaluation](#evaluation) · [Performance](#performance) · [Citation](#citation)
 
 </div>
+
+## ED2-T5
+
+[ED2-T5](ed2_t5.py) trains a small encoder-decoder from scratch for **next-item recommendation**. It uses the [TIGER architecture settings](https://arxiv.org/pdf/2305.05065#page=6) with ED2 user and item SIDs. The encoder reads a user SID followed by up to 20 items in chronological order. The decoder predicts the next item's SID and EOS. No pretrained weights, tokenizer download, LoRA or DeepSpeed are needed.
+
+| Backbone | Encoder / decoder | Hidden / FFN | Heads × head size | Vocabulary |
+| --- | --- | --- | --- | --- |
+| T5 · ~4.7M parameters¹ | 4 / 4 | 128 / 1,024 | 6 × 64 | SID tokens, PAD and EOS |
+
+¹ With about 2,050 tokens and shared input/output weights. The actual count depends on the indices and collision suffixes. This variant focuses on SeqRec and omits the language-prompt tasks. The backbone results below are for the original experiments.
+
+### Train on one GPU or CPU
+
+Install PyTorch for your device, then run the following from the repository root.
+
+```bash
+python -m pip install transformers==4.45.2 numpy scikit-learn
+```
+
+Both modes require `data/Instruments/Instruments.inter.json` containing **user ID → chronological item IDs**. The bundled `Instruments.inter.user.json` contains the reverse mapping. Use the [dataset download](https://drive.google.com/drive/folders/1RcJ2M1l5zWPHYuGd9l5Gibcs5w5aI3y6) for the forward histories. Use at least three events per user. The last two events are held out for validation and test. Earlier prefixes with a nonempty history become training examples.
+
+**Train both indices and T5.** Add `Instruments.item.json` with each item's title and description and `Instruments.user.json` with `user_explicit_preference` lists to the same folder. Use profiles derived only from training data.
+
+```bash
+python ed2_t5.py train --dataset Instruments --data_path ./data \
+    --output_dir ./runs/t5 --joint_epochs 1 --epochs 10 --batch_size 128
+```
+
+[Joint training](t5_index.py) computes TF-IDF and truncated SVD text features once. Two RQ-VAEs assign four nearest-centroid codes per entity using up to 256 entries per level. Training combines next-SID cross-entropy, RQ-VAE losses and alignment of T5 SID representations with reconstructed text features. Once joint training finishes, ED2-T5 freezes the IDs, adds a unique collision suffix to each item within its group and continues training T5 on the final SIDs.
+
+**Reuse existing indices.** To skip text processing and joint training, point `--index_dir` at the directory containing `indices.item.json` and `indices.user.json`. Keep the item collision suffixes. Only the forward histories and both indices are needed.
+
+```bash
+python ed2_t5.py train --dataset Instruments --data_path ./data \
+    --index_dir ./Instruments --output_dir ./runs/t5-fixed --epochs 10
+```
+
+Choose an empty output directory. Training uses CUDA when available, with BF16 for the T5 prediction loss on supported GPUs. Use `--device cpu` to force CPU execution. Each run saves the T5 checkpoint with the lowest validation loss, both indices, `sid_vocab.json` and `run.json` together. Keep these files together for inference.
+
+### Evaluate and recommend
+
+```bash
+RUN=./runs/t5
+python ed2_t5.py evaluate --checkpoint "$RUN" --data_path ./data --split test
+python ed2_t5.py recommend --checkpoint "$RUN" --user_id 0 --history 0 1 2 --top_k 10
+```
+
+Use IDs from your catalog and pass the history from oldest to newest. [Beam search](t5_beam.py) follows valid catalog prefixes through the collision suffix and scores EOS. It returns distinct item IDs and allows repeat purchases. Evaluation writes Hit@1/5/10 and NDCG@5/10 to `test_metrics.json`. Use `--split valid` for validation. The recommendation command needs only the saved run directory.
+
+Run the offline T5 tests with `python -m unittest tests.test_ed2_t5 tests.test_t5_beam -v`. The following sections document the original LLaMA pipeline.
 
 ## Backbone experiments
 
@@ -75,7 +125,7 @@ Scores are shown to four decimal places. Recomputing gains from these rounded va
 The offline tests build a tiny LLaMA locally and use synthetic data. You can run them without pretrained weights or a GPU.
 
 ```bash
-git clone --branch codex/ed2-p1-performance https://github.com/Esperanto-mega/ED2.git
+git clone --branch codex/ed2-t5 https://github.com/Esperanto-mega/ED2.git
 cd ED2
 ```
 
