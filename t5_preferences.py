@@ -14,10 +14,10 @@ def _alternatives(values):
     return tuple(dict.fromkeys(s.strip() for s in values if isinstance(s, str) and s.strip()))
 
 
-def build_preferences(path, sequences, max_history, vocab, output_dir):
-    """Return (user, history, text alternatives, target item or None) per task."""
+def preference_rows(path, sequences, max_history):
+    """Filter complete histories before fitting a tokenizer for either variant."""
     if not path.is_file():
-        return {}
+        return []
     data = load_table(path)
     intentions = data.get("user_vague_intention", {}).get("train", {})
     profiles = data.get("user_explicit_preference", {})
@@ -41,35 +41,45 @@ def build_preferences(path, sequences, max_history, vocab, output_dir):
         queries = _alternatives(intent.get("querys", ()))
         if queries:
             rows.append((user, history[-max_history:], queries, target))
-    if not rows:
-        return {}
+    return rows
 
+
+def encode_texts(groups, vocab, path):
+    """Fit one vocabulary and encode groups of text alternatives in bounded batches."""
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tokenizer.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(vocab_size=4096, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
                                   show_progress=False)
-    tokenizer.train_from_iterator((texts for _, _, texts, _ in rows), trainer=trainer)
+    tokenizer.train_from_iterator(iter(groups), trainer=trainer)
     tokenizer.enable_truncation(max_length=64)
-    tokenizer.save(str(output_dir / "preference_tokenizer.json"))
+    tokenizer.save(str(path))
     text_ids = list(range(len(vocab), len(vocab) + tokenizer.get_vocab_size()))
     vocab.update({f"<text-{i}>": token for i, token in enumerate(text_ids)})
 
+    for start in range(0, len(groups), 512):
+        batch = groups[start:start + 512]
+        encoded = iter(tokenizer.encode_batch([s for texts in batch for s in texts]))
+        for texts in batch:
+            yield tuple([text_ids[i] for i in next(encoded).ids] for _ in texts)
+
+
+def build_preferences(path, sequences, max_history, vocab, output_dir):
+    """Return (user, history, text alternatives, target item or None) per task."""
+    rows = preference_rows(path, sequences, max_history)
+    if not rows:
+        return {}
+    groups = [texts for _, _, texts, _ in rows]
+    encoded = encode_texts(groups, vocab, output_dir / "preference_tokenizer.json")
     tasks = {}
-    # Bound the number of temporary Encoding objects and reuse the same query
-    # row (and shared token integers) across both implicit directions.
-    for start in range(0, len(rows), 512):
-        batch = rows[start:start + 512]
-        encoded = iter(tokenizer.encode_batch([s for _, _, texts, _ in batch for s in texts]))
-        for user, history, texts, target in batch:
-            alternatives = tuple([text_ids[i] for i in next(encoded).ids] for _ in texts)
-            row = (user, history, alternatives, target)
-            if target is None:
-                tasks.setdefault("preferenceobtain", []).append(row)
-            else:
-                tasks.setdefault("query2item", []).append(row)
-                if history:
-                    tasks.setdefault("history2query", []).append(row)
+    for (user, history, _, target), alternatives in zip(rows, encoded):
+        row = (user, history, alternatives, target)
+        if target is None:
+            tasks.setdefault("preferenceobtain", []).append(row)
+        else:
+            tasks.setdefault("query2item", []).append(row)
+            if history:
+                tasks.setdefault("history2query", []).append(row)
     for task in tasks:
         vocab[f"<{task}>"] = len(vocab)
     return tasks

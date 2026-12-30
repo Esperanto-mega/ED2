@@ -1,4 +1,4 @@
-"""Joint user/item indexing for ED2-T5, using only local text and SID tokens."""
+"""Item-only and dual indexing for ED2-T5 using local text and SID tokens."""
 
 from collections import Counter
 import json
@@ -45,7 +45,7 @@ def token_alignment(latent, codes, levels):
 
 
 def text_features(texts, width, seed):
-    # Fit one shared space for item descriptions and training-only user profiles.
+    # In Dual, the training-only user profiles share the item feature space.
     matrix = TfidfVectorizer(dtype=np.float32, max_features=20000, sublinear_tf=True,
                              token_pattern=r"(?u)\b\w+\b").fit_transform(texts)
     if matrix.shape[1] > width:
@@ -96,21 +96,22 @@ class DynamicIndex(nn.Module):
         return result
 
 
-class DualIndex(nn.Module):
-    def __init__(self, data_dir, dataset, vocab, width, device, seed):
+class SingleIndex(nn.Module):
+    def __init__(self, data_dir, dataset, vocab, width, device, seed, *, profiles=None):
         super().__init__()
         items = json.loads((data_dir / f"{dataset}.item.json").read_text())
-        users = json.loads((data_dir / f"{dataset}.user.json").read_text())["user_explicit_preference"]
         texts = [v["title"] + " " + v["description"] for v in items.values()]
-        texts.extend(" ".join(profile) for profile in users.values())
+        if profiles is not None:
+            texts.extend(" ".join(profile) for profile in profiles.values())
         with threadpool_limits(limits=1, user_api="blas"):
             features = text_features(texts, width, seed).to(device)
             self.items = DynamicIndex(items, features[:len(items)], "abcd", vocab)
-            self.users = DynamicIndex(users, features[len(items):], "zyxw", vocab)
+            self.users = None
+            if profiles is not None:
+                self.users = DynamicIndex(profiles, features[len(items):], "zyxw", vocab)
 
     def lookup(self, model, users, items, beta1, beta2):
-        # Text generation from history uses only the item branch. Average each
-        # m-GTR term over the branches present, retaining separate negative pools.
+        # Average m-GTR over active branches, so Single uses the full weights.
         branches = [(self.items, items)]
         if users:
             branches.insert(0, (self.users, users))
@@ -125,22 +126,31 @@ class DualIndex(nn.Module):
         return outputs[0][0] if users else None, outputs[-1][0], auxiliary
 
     def forward(self, model, rows, predict_user=False, beta1=0.5, beta2=1.0):
-        anchors = list(dict.fromkeys(key for key, _, _ in rows))
+        anchors = list(dict.fromkeys(key for key, _, _ in rows)) if self.users is not None else []
         entities = list(dict.fromkeys(key for _, target, hist in rows for key in [target, *hist]))
         if predict_user:
             entity_sid, anchor_sid, auxiliary = self.lookup(model, entities, anchors, beta1, beta2)
         else:
             anchor_sid, entity_sid, auxiliary = self.lookup(model, anchors, entities, beta1, beta2)
         device = entity_sid.device
-        anchor_pos = {key: i for i, key in enumerate(anchors)}
         entity_pos = {key: i for i, key in enumerate(entities)}
         width = max(len(hist) for _, _, hist in rows) + 1
         positions = [[entity_pos[target], *[entity_pos[k] for k in hist], *[-1] * (width - len(hist) - 1)]
                      for _, target, hist in rows]
         positions = torch.tensor(positions, device=device)
         history = entity_sid[positions[:, 1:]].masked_fill(positions[:, 1:, None].eq(-1), 0)
-        prefix = anchor_sid[[anchor_pos[key] for key, _, _ in rows]]
-        inputs = torch.cat((prefix, history.flatten(1)), dim=1)
+        inputs = history.flatten(1)
+        if anchor_sid is not None:
+            anchor_pos = {key: i for i, key in enumerate(anchors)}
+            prefix = anchor_sid[[anchor_pos[key] for key, _, _ in rows]]
+            inputs = torch.cat((prefix, inputs), dim=1)
         labels = F.pad(entity_sid[positions[:, 0]], (0, 1), value=1)
 
         return inputs, labels, auxiliary
+
+
+class DualIndex(SingleIndex):
+    def __init__(self, data_dir, dataset, vocab, width, device, seed):
+        users = json.loads((data_dir / f"{dataset}.user.json").read_text())
+        super().__init__(data_dir, dataset, vocab, width, device, seed,
+                         profiles=users["user_explicit_preference"])
