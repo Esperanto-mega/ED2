@@ -12,20 +12,12 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from threadpoolctl import threadpool_limits
 
-from index.models.rqvae import RQVAE
-
-
-def _direction(x):
-    # K-means can exactly reconstruct a row before the last level. Suppress
-    # roundoff-sized residuals instead of scaling their gradients by 1 / eps.
-    x = x.float()
-    norm = x.norm(dim=1, keepdim=True)
-    return torch.where(norm > 1e-5, x / norm.clamp_min(1e-5), 0.)
+from t5_hvqae import HVQAE, unit_direction
 
 
 def _alignment(queries, candidates, weighted):
     # Eqs. (8)-(10) use negative probabilities, with no outer logarithm.
-    q, c = _direction(queries), _direction(candidates)
+    q, c = unit_direction(queries), unit_direction(candidates)
     scores = (1 + q @ c.T) * 0.5
     positive = scores.diagonal()
     if weighted:
@@ -43,8 +35,6 @@ def alignment(queries, candidates, weighted=False):
 
 
 def token_alignment(latent, codes, levels):
-    # Retrieve actual codewords. The straight-through output of the quantizer
-    # would cut the codebook gradient and cancel the next residual's gradient.
     residual = latent
     losses = []
     for m, level in enumerate(levels):
@@ -81,30 +71,22 @@ class DynamicIndex(nn.Module):
             for token in level:
                 vocab[token] = len(vocab)
         self.register_buffer("offsets", features.new_tensor(offsets, dtype=torch.long))
-        self.rqvae = RQVAE(in_dim=features.size(1), layers=[128, 64], e_dim=32,
-                           num_emb_list=[size] * len(prefixes), sk_epsilons=[0.] * len(prefixes),
-                           kmeans_init=True, kmeans_iters=20).to(features.device)
-        for level in self.rqvae.rq.vq_layers:
-            level.use_nearest = True
+        self.hvqae = HVQAE(features.size(1), size, len(prefixes)).to(features.device)
         # Even the first minibatch can contain fewer unique users than codewords.
-        with torch.no_grad():
-            sample = torch.randperm(len(keys), device=features.device)[:4096]
-            self.rqvae.get_indices(features[sample])
+        sample = torch.randperm(len(keys), device=features.device)[:4096]
+        self.hvqae.initialize(features[sample])
 
     def forward(self, keys, token_weight=0.):
         feats = self.features[[self.rows[k] for k in keys]]
-        latent = self.rqvae.encoder(feats)
-        quantized, quantization, codes = self.rqvae.rq(latent)
-        reconstructed = self.rqvae.decoder(quantized)
-        loss, _ = self.rqvae.compute_loss(reconstructed, quantization, feats)
+        latent, codes, loss = self.hvqae(feats)
         if token_weight:
-            loss = loss + token_weight * token_alignment(latent, codes, self.rqvae.rq.vq_layers)
+            loss = loss + token_weight * token_alignment(latent, codes, self.hvqae.levels)
         return codes + self.offsets, feats, loss
 
     @torch.no_grad()
     def export(self, suffix=False):
         counts, result = Counter(), {}
-        codes = torch.cat([self.rqvae.get_indices(chunk) for chunk in self.features.split(2048)])
+        codes = torch.cat([self.hvqae.get_indices(chunk) for chunk in self.features.split(2048)])
         for key, row in zip(self.rows, codes.tolist()):
             tokens = [level[i] for level, i in zip(self.tokens, row)]
             if suffix:
@@ -126,14 +108,29 @@ class DualIndex(nn.Module):
             self.items = DynamicIndex(items, features[:len(items)], "abcd", vocab)
             self.users = DynamicIndex(users, features[len(items):], "zyxw", vocab)
 
+    def lookup(self, model, users, items, beta1, beta2):
+        # Text generation from history uses only the item branch. Average each
+        # m-GTR term over the branches present, retaining separate negative pools.
+        branches = [(self.items, items)]
+        if users:
+            branches.insert(0, (self.users, users))
+        outputs = [side(keys, beta2 / len(branches)) for side, keys in branches]
+        auxiliary = sum(loss for _, _, loss in outputs)
+        if beta1:
+            sids = torch.cat([codes for codes, _, _ in outputs])
+            hidden = model.encoder(input_ids=sids).last_hidden_state.mean(1)
+            parts = hidden.split([len(keys) for _, keys in branches])
+            id_loss = sum(alignment(h, text) for h, (_, text, _) in zip(parts, outputs))
+            auxiliary = auxiliary + beta1 * id_loss / len(branches)
+        return outputs[0][0] if users else None, outputs[-1][0], auxiliary
+
     def forward(self, model, rows, predict_user=False, beta1=0.5, beta2=1.0):
-        # Swap entity roles for User Co-Purchase. Each branch has its own
-        # negative pool of distinct entities, including the prediction targets.
-        source, target_index = (self.items, self.users) if predict_user else (self.users, self.items)
         anchors = list(dict.fromkeys(key for key, _, _ in rows))
         entities = list(dict.fromkeys(key for _, target, hist in rows for key in [target, *hist]))
-        anchor_sid, anchor_text, anchor_loss = source(anchors, beta2 / 2)
-        entity_sid, entity_text, entity_loss = target_index(entities, beta2 / 2)
+        if predict_user:
+            entity_sid, anchor_sid, auxiliary = self.lookup(model, entities, anchors, beta1, beta2)
+        else:
+            anchor_sid, entity_sid, auxiliary = self.lookup(model, anchors, entities, beta1, beta2)
         device = entity_sid.device
         anchor_pos = {key: i for i, key in enumerate(anchors)}
         entity_pos = {key: i for i, key in enumerate(entities)}
@@ -146,11 +143,4 @@ class DualIndex(nn.Module):
         inputs = torch.cat((prefix, history.flatten(1)), dim=1)
         labels = F.pad(entity_sid[positions[:, 0]], (0, 1), value=1)
 
-        auxiliary = anchor_loss + entity_loss
-        if beta1:
-            sids = torch.cat((anchor_sid, entity_sid))
-            hidden = model.encoder(input_ids=sids).last_hidden_state.mean(1)
-            id_loss = (alignment(hidden[:len(anchors)], anchor_text)
-                       + alignment(hidden[len(anchors):], entity_text)) / 2
-            auxiliary = auxiliary + beta1 * id_loss
         return inputs, labels, auxiliary

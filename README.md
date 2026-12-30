@@ -25,20 +25,13 @@ ED2 learns semantic IDs (SIDs) for **both users and items**. Two residual quanti
 
 ## ED2-T5
 
-[ED2-T5](ed2_t5.py) trains a small encoder-decoder from scratch for **next-item recommendation**. It uses the [TIGER architecture settings](https://arxiv.org/pdf/2305.05065#page=6) with ED2 user and item SIDs. This branch adds **User Co-Purchase** and **multi-grained token regulation (m-GTR)**. No pretrained weights, tokenizer download, LoRA or DeepSpeed are needed.
+[ED2-T5](ed2_t5.py) trains a small encoder-decoder from scratch for **next-item recommendation**. Branch `ed2-t5_p0_p1` combines the [TIGER backbone settings](https://arxiv.org/pdf/2305.05065#page=6) with ED2's **dual HVQAE indexers**, **indexer warm-up**, **m-GTR** and **five generation tasks**. Training runs offline with local metadata. The backbone experiments below describe the original LLM runs.
 
-| Backbone | Encoder / decoder | Hidden / FFN | Heads × head size | Vocabulary |
-| --- | --- | --- | --- | --- |
-| T5 · ~4.7M parameters¹ | 4 / 4 | 128 / 1,024 | 6 × 64 | SID tokens, PAD and EOS |
+| Encoder / decoder | Hidden / FFN | Heads × head size | Shared vocabulary |
+| --- | --- | --- | --- |
+| 4 / 4 | 128 / 1,024 | 6 × 64 | User and item SID tokens, text tokens, task markers, PAD and EOS |
 
-¹ With about 2,050 tokens and shared input/output weights. The actual count depends on the indices and collision suffixes. Both tasks use SID tokens only. The backbone results below are for the original experiments.
-
-| Training task | Encoder input, up to 20 history entries | Decoder target |
-| --- | --- | --- |
-| SeqRec | User SID + chronological item SIDs | Next item SID + EOS |
-| User Co-Purchase | Item SID + previous distinct purchaser SIDs | Another purchaser SID + EOS |
-
-Each epoch interleaves shuffled batches of the two tasks, visiting each training window once. Validation, checkpoint selection and test metrics use SeqRec only.
+With 2,048 SID tokens, 4,096 text tokens and three task markers, T5 has about **5.25M parameters** before item collision suffixes. The two indexers add about 264K trainable parameters during joint training.
 
 ### Train on one GPU or CPU
 
@@ -48,22 +41,63 @@ Install PyTorch for your device, then run the following from the repository root
 python -m pip install transformers==4.45.2 numpy scikit-learn
 ```
 
-Both modes require `data/Instruments/Instruments.inter.json` containing **user ID → chronological item IDs**. The bundled `Instruments.inter.user.json` contains the reverse mapping. Use the [dataset download](https://drive.google.com/drive/folders/1RcJ2M1l5zWPHYuGd9l5Gibcs5w5aI3y6) for the forward histories. Use at least three events per user. The last two events are held out for validation and test. Earlier prefixes with a nonempty history become training examples.
+Download the [data](https://drive.google.com/drive/folders/1RcJ2M1l5zWPHYuGd9l5Gibcs5w5aI3y6) and place the following files in `data/Instruments/`. Use `cp -n Instruments.inter.user.json data/Instruments/` to copy the bundled reverse mapping.
 
-[Co-purchase windows](t5_copurchase.py) use only distinct buyers who interacted with an item in the training split. To preserve the supplied buyer order, put `<dataset>.inter.user.json` next to the forward histories. For Instruments, run `cp -n Instruments.inter.user.json data/Instruments/`. Missing buyers or files use the order of users in the forward file, which cannot recover cross-user timestamps. Items with fewer than two training buyers produce no co-purchase examples.
+| File | Contents |
+| --- | --- |
+| `Instruments.inter.json` | User ID → chronological item IDs. Use at least three events per user. The final two are held out for validation and test. |
+| `Instruments.inter.user.json` | Optional item → buyer order. Missing entries use forward-file order, which cannot recover cross-user timestamps. |
+| `Instruments.item.json` | Item ID → `title` and `description` for the item indexer. |
+| `Instruments.user.json` | `user_explicit_preference[user]` lists for the user indexer and profile task. Optional `user_vague_intention.train[user]` records provide `inters`, `item` and `querys` for the implicit tasks. |
 
-**Train both indices and T5.** Add `Instruments.item.json` with each item's title and description and `Instruments.user.json` with `user_explicit_preference` lists to the same folder. Use profiles derived only from training data.
+**Use profiles derived only from training events.** The profile strings contain no split information, so their provenance cannot be checked by the loader.
 
 ```bash
 python ed2_t5.py train --dataset Instruments --data_path ./data \
-    --output_dir ./runs/t5 --joint_epochs 1 --epochs 10 --batch_size 128 \
-    --beta1 0.5 --beta2 1.0
+    --output_dir ./runs/t5 --batch_size 128 \
+    --warmup_epochs 1 --warmup_lr 1e-3 \
+    --joint_epochs 1 --lr 5e-4 --beta1 0.5 --beta2 1.0 --epochs 10
 ```
 
-[Joint training](t5_index.py) computes TF-IDF and truncated SVD text features once. Two RQ-VAEs assign four nearest-centroid codes per entity using up to 256 entries per level. The joint objective retains the T5 variant's two RQ-VAE reconstruction and quantization losses alongside the paper's generation and m-GTR terms.
+Choose an empty output directory. Training uses CUDA when available, with BF16 for T5 prediction on supported GPUs. Pass `--device cpu` to force CPU execution.
+
+| Stage | Default | What gets trained |
+| --- | --- | --- |
+| Indexer warm-up | 1 epoch · AdamW at 1e-3 | Both HVQAEs visit each entity once per epoch using reconstruction, codebook and commitment losses. T5 is created afterwards. Set `--warmup_epochs 0` to skip this stage. |
+| Joint training | 1 epoch · AdamW at 5e-4 | Both indexers and T5 train together with generation, HVQAE and m-GTR losses. |
+| Fixed SID training | 10 epochs · AdamW at 5e-4 | T5 trains with generation loss on exported indices. Each item receives a collision suffix. The lowest SeqRec validation loss selects the checkpoint. |
+
+**Reuse existing indices.** Point `--index_dir` at a directory containing `indices.item.json` and `indices.user.json`. Keep the item suffixes. This skips warm-up, joint training and m-GTR. Only the forward histories and indices are required. Available preference tasks run automatically when the user file is present.
+
+```bash
+python ed2_t5.py train --dataset Instruments --data_path ./data \
+    --index_dir ./Instruments --output_dir ./runs/t5-fixed --epochs 10
+```
+
+### Training tasks
+
+Joint and fixed SID epochs shuffle batches across all available tasks. Each row is visited once per epoch. Histories keep the most recent `--max_history` entries (default 20). Each target ends with EOS.
+
+| Task | Encoder input | Decoder target |
+| --- | --- | --- |
+| SeqRec | User SID + chronological item SIDs | Next item SID |
+| [User Co-Purchase](t5_copurchase.py) | Item SID + previous distinct training buyer SIDs | Another buyer SID |
+| Implicit · `history2query` | Task marker + item history before a search | Search query |
+| Implicit · `query2item` | Task marker + user SID + search query | Matching item SID |
+| Explicit · `preferenceobtain` | Task marker + item history | Preference summary |
+
+[Preference examples](t5_preferences.py) use the query variant of the paper's implicit task. The loader checks that the **entire** search history followed by the target item is a prefix of the user's training sequence before truncation or tokenizer fitting. It ignores test records. Empty search histories contribute only to `query2item`. The profile task follows ED2's `sequence[:-3]` convention, falling back to the sole training event for three-event users. Both history-to-text tasks omit the profile-derived user SID.
+
+When alternatives exist, each task samples one query or profile per row per epoch. A local byte-level BPE tokenizer learns up to 4,096 tokens from the retained texts, with a 64-token limit per text. `preference_tokenizer.json` stores it alongside the checkpoint. Local text ID `i` maps to `<text-i>` in `sid_vocab.json`. Training logs and `run.json` report active task counts and training settings.
+
+### Dual HVQAE and m-GTR
+
+[Each indexer](t5_index.py) projects fixed 128-dimensional TF-IDF/SVD features to 64 dimensions. [HVQAE](t5_hvqae.py) initializes four residual codebooks with K-means, each with up to 256 entries. Following Eqs. (3)–(5), each level predicts a unit mean direction and a positive concentration, samples a [von Mises–Fisher direction](t5_vmf.py), draws a categorical code and subtracts its codeword from the residual. Export uses the mean direction and argmax at every level for repeatable SIDs.
+
+This T5 implementation uses 16 times cosine similarity for the categorical logits and straight-through Gumbel-softmax for the hard draw. Gradients through the accepted vMF proposal omit the rejection correction and are approximate. The discrete SIDs sent to T5 carry no gradients. The indexers retain reconstruction and quantization losses alongside the paper's generation and m-GTR terms.
 
 $$
-L = L_{\mathrm{generation}} + L_{\mathrm{RQ,user}} + L_{\mathrm{RQ,item}} + \beta_1 L_{\mathrm{ID}} + \beta_2 L_{\mathrm{Token}}
+L = L_{\mathrm{generation}} + \sum_{b\in\mathrm{active}} L_{\mathrm{HVQAE},b} + \beta_1 L_{\mathrm{ID}} + \beta_2 L_{\mathrm{Token}}
 $$
 
 | Setting | Default | Supervision during joint training |
@@ -71,20 +105,9 @@ $$
 | `--beta1` | 0.5 | Eq. (8) pairs each mean-pooled T5 SID representation with the entity's original text features. |
 | `--beta2` | 1.0 | Eqs. (9)–(10) pair each residual with its selected codeword at every level, weighting the denominator by inverse residual similarity. |
 
-Each branch uses all distinct entities of its type in the batch, including targets. The two branches contribute equally to each m-GTR term. Following the printed equations, each term is a negative mean probability. Set either coefficient to zero to disable its term. Setting both to zero keeps both generation tasks and the RQ-VAE losses.
+Each branch uses all distinct entities of its type in the batch, including targets. Both m-GTR terms average over the active branches. History-to-text batches use only the item branch. Each term is a negative mean probability. Set either coefficient to zero to disable its term.
 
-The implementation uses shifted cosine similarity `(1 + cosine) / 2`. It treats vectors with norm at most `1e-5` as having no direction, floors the weights at `1e-6` before taking reciprocals and sets each self-weight to 1. Index alignment trains the T5 encoder against fixed text features. Token alignment trains the RQ encoders and codebooks using the actual residuals and selected codewords.
-
-After joint training, ED2-T5 freezes the IDs, adds a collision suffix to each item and trains T5 on both tasks using generation loss alone. The run records the effective weights and co-purchase window count in `run.json`.
-
-**Reuse existing indices.** Point `--index_dir` at the directory containing `indices.item.json` and `indices.user.json`. Keep the item collision suffixes. Only the forward histories and both indices are needed. This mode trains both tasks on fixed IDs and skips joint training, so both m-GTR weights are inactive.
-
-```bash
-python ed2_t5.py train --dataset Instruments --data_path ./data \
-    --index_dir ./Instruments --output_dir ./runs/t5-fixed --epochs 10
-```
-
-Choose an empty output directory. Training uses CUDA when available, with BF16 for the T5 prediction loss on supported GPUs. Use `--device cpu` to force CPU execution. Each run saves the T5 checkpoint with the lowest validation loss, both indices, `sid_vocab.json` and `run.json` together. Keep these files together for inference.
+The implementation uses shifted cosine similarity `(1 + cosine) / 2` for m-GTR. It treats vectors with norm at most `1e-5` as having no direction, floors the weights at `1e-6` before taking reciprocals and sets each self-weight to 1.
 
 ### Evaluate and recommend
 
@@ -94,9 +117,9 @@ python ed2_t5.py evaluate --checkpoint "$RUN" --data_path ./data --split test
 python ed2_t5.py recommend --checkpoint "$RUN" --user_id 0 --history 0 1 2 --top_k 10
 ```
 
-Use IDs from your catalog and pass the history from oldest to newest. [Beam search](t5_beam.py) follows valid catalog prefixes through the collision suffix and scores EOS. It returns distinct item IDs and allows repeat purchases. Evaluation writes Hit@1/5/10 and NDCG@5/10 to `test_metrics.json`. Use `--split valid` for validation. The recommendation command needs only the saved run directory.
+Keep the T5 checkpoint, both exported indices, `sid_vocab.json` and `run.json` together. Use IDs from your catalog and pass the history from oldest to newest. [Beam search](t5_beam.py) follows valid catalog prefixes through the collision suffix and scores EOS. It returns distinct item IDs and allows repeat purchases. Evaluation writes Hit@1/5/10 and NDCG@5/10 to `test_metrics.json`. Use `--split valid` for validation. The recommendation command needs only the saved run directory.
 
-Run the offline T5 tests with `python -m unittest tests.test_ed2_t5 tests.test_t5_copurchase tests.test_t5_mgtr tests.test_t5_beam -v`. The following sections document the original LLaMA pipeline.
+Run the offline T5 tests with `python -m unittest discover -s tests -p 'test_*t5*.py' -v`. The following sections document the original LLaMA pipeline.
 
 ## Backbone experiments
 

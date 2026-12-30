@@ -1,4 +1,4 @@
-"""Train and serve an ED2 sequential recommender with a small, SID-only T5."""
+"""Train and serve an ED2 sequential recommender with a small T5."""
 
 import argparse
 import json
@@ -14,6 +14,7 @@ from dataset_utils import HistoryWindows
 from evaluate import get_metrics_results
 from t5_beam import CatalogBeam
 from t5_copurchase import copurchase_windows
+from t5_preferences import build_preferences, preference_batch
 
 
 def read_json(path):
@@ -79,7 +80,14 @@ class SIDs:
         width = max(map(len, seqs))
         return torch.tensor([s + [0] * (width - len(s)) for s in seqs], device=self.device)
 
-    def batch(self, rows, predict_user=False):
+    def lookup(self, users, items):
+        user_ids = torch.tensor([self.users[u] for u in users], device=self.device) if users else None
+        item_ids = torch.tensor([self.items[i] for i in items], device=self.device)
+        return user_ids, item_ids, 0.
+
+    def batch(self, rows, predict_user=False, task=None):
+        if task:
+            return preference_batch(task, rows, self.vocab, self.lookup)
         inputs = self.inputs(((key, hist) for key, _, hist in rows), predict_user)
         targets = self.users if predict_user else self.items
         labels = torch.tensor([targets[target] + [1] for _, target, _ in rows], device=self.device)
@@ -95,21 +103,23 @@ def build_model(vocab_size):
     ))
 
 
-def run_epoch(model, examples, encode, batch_size, optimizer=None, copurchase=None):
+def run_epoch(model, examples, encode, batch_size, optimizer=None, copurchase=None, preferences=None):
     start = perf_counter()
     training = optimizer is not None
     model.train(training)
-    # Each batch predicts one SID type. User and item targets can differ in length.
-    datasets = [examples]
+    # Interleave homogeneous batches. Only SeqRec contributes to validation.
+    datasets = {"seqrec": examples}
     if training and copurchase:
-        datasets.append(copurchase)
-    loaders = [DataLoader(data, batch_size=batch_size, shuffle=training, collate_fn=list)
-               for data in datasets]
-    tasks = [i for i, loader in enumerate(loaders) for _ in range(len(loader))]
+        datasets["copurchase"] = copurchase
+    if training and preferences:
+        datasets.update(preferences)
+    loaders = {task: DataLoader(data, batch_size=batch_size, shuffle=training, collate_fn=list)
+               for task, data in datasets.items()}
+    tasks = [task for task, loader in loaders.items() for _ in range(len(loader))]
     if training:
         np.random.shuffle(tasks)
-    batches = [iter(loader) for loader in loaders]
-    count = sum(map(len, datasets))
+    batches = {task: iter(loader) for task, loader in loaders.items()}
+    count = sum(map(len, datasets.values()))
     total = torch.zeros((), device=model.device)
     bf16 = model.device.type == "cuda" and torch.cuda.is_bf16_supported()
     with torch.set_grad_enabled(training):
@@ -117,7 +127,10 @@ def run_epoch(model, examples, encode, batch_size, optimizer=None, copurchase=No
             rows = next(batches[task])
             if training:
                 optimizer.zero_grad(set_to_none=True)
-            inputs, labels, auxiliary = encode(rows, predict_user=task == 1)
+            if task in ("seqrec", "copurchase"):
+                inputs, labels, auxiliary = encode(rows, predict_user=task == "copurchase")
+            else:
+                inputs, labels, auxiliary = encode(rows, task=task)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
                 loss = model(input_ids=inputs, attention_mask=inputs.ne(0),
                              labels=labels, use_cache=False).loss + auxiliary
@@ -136,19 +149,48 @@ def run_epoch(model, examples, encode, batch_size, optimizer=None, copurchase=No
     return value
 
 
-def joint_train(args, folder, train, copurchase, vocab):
+def warmup_indexer(dual, epochs, batch_size, lr):
+    if not epochs:
+        return
+    dual.train()
+    optimizer = torch.optim.AdamW(dual.parameters(), lr=lr)
+    for epoch in range(epochs):
+        total = dual.items.features.new_zeros(())
+        for side in (dual.items, dual.users):
+            order = torch.randperm(len(side.rows), device=side.features.device)
+            for batch in order.split(batch_size):
+                optimizer.zero_grad(set_to_none=True)
+                _, _, loss = side.hvqae(side.features[batch])
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(side.parameters(), 1.)
+                optimizer.step()
+                total += loss.detach() * len(batch)
+        value = total.item() / (len(dual.items.rows) + len(dual.users.rows))
+        if not np.isfinite(value):
+            raise FloatingPointError("Non-finite indexer warm-up loss")
+        print(f"Indexer warm-up epoch {epoch + 1}  loss {value:.4f}", flush=True)
+
+
+def joint_train(args, folder, train, copurchase, preferences, vocab):
     from t5_index import DualIndex
 
     dual = DualIndex(folder, args.dataset, vocab, 128, args.device, args.seed)
     check_coverage(train.sequences, dual.items.rows, dual.users.rows)
+    # T5 is instantiated only after the index-only optimizer has finished.
+    warmup_indexer(dual, args.warmup_epochs, args.batch_size, args.warmup_lr)
     model = build_model(len(vocab)).to(args.device)
     optimizer = torch.optim.AdamW([*model.parameters(), *dual.parameters()], lr=args.lr)
 
-    def encode(rows, predict_user):
+    def lookup(users, items):
+        return dual.lookup(model, users, items, args.beta1, args.beta2)
+
+    def encode(rows, predict_user=False, task=None):
+        if task:
+            return preference_batch(task, rows, vocab, lookup)
         return dual(model, rows, predict_user=predict_user, beta1=args.beta1, beta2=args.beta2)
 
     for epoch in range(args.joint_epochs):
-        loss = run_epoch(model, train, encode, args.batch_size, optimizer, copurchase)
+        loss = run_epoch(model, train, encode, args.batch_size, optimizer, copurchase, preferences)
         print(f"Joint epoch {epoch + 1}  loss {loss:.4f}", flush=True)
     dual.eval()
     return model, dual.items.export(suffix=True), dual.users.export()
@@ -170,14 +212,19 @@ def train_model(args):
     out = args.output_dir
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"Choose an empty output directory to avoid mixing checkpoints and indices: {out}")
+    out.mkdir(parents=True, exist_ok=True)
     vocab = {"<pad>": 0, "</s>": 1}
+    preferences = build_preferences(folder / f"{args.dataset}.user.json", sequences,
+                                    args.max_history, vocab, out)
+    counts = {name: len(rows) for name, rows in preferences.items()}
+    print(f"Preference examples: {counts}", flush=True)
     if args.index_dir:
-        print("Reusing fixed indices. Joint training and m-GTR are disabled.")
+        print("Reusing fixed indices. Warm-up, joint training and m-GTR are disabled.")
         items = read_json(args.index_dir / "indices.item.json")
         users = read_json(args.index_dir / "indices.user.json")
     else:
         print(f"Joint m-GTR weights: beta1={args.beta1}, beta2={args.beta2}", flush=True)
-        model, items, users = joint_train(args, folder, train, copurchase, vocab)
+        model, items, users = joint_train(args, folder, train, copurchase, preferences, vocab)
     check_coverage(sequences, items, users)
     sids = SIDs(items, users, vocab, args.device)
     if args.index_dir:
@@ -186,7 +233,6 @@ def train_model(args):
         # Append collision suffixes only after freezing both codebooks.
         model.resize_token_embeddings(len(vocab))
 
-    out.mkdir(parents=True, exist_ok=True)
     write_json(out / "indices.item.json", items)
     write_json(out / "indices.user.json", users)
     write_json(out / "sid_vocab.json", vocab)
@@ -195,7 +241,7 @@ def train_model(args):
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     best = float("inf")
     for epoch in range(1, args.epochs + 1):
-        loss = run_epoch(model, train, sids.batch, args.batch_size, optimizer, copurchase)
+        loss = run_epoch(model, train, sids.batch, args.batch_size, optimizer, copurchase, preferences)
         val = run_epoch(model, valid, sids.batch, args.batch_size)
         print(f"Fixed SID epoch {epoch}  train {loss:.4f}  SeqRec valid {val:.4f}", flush=True)
         if val < best:
@@ -206,6 +252,10 @@ def train_model(args):
                                               beta1=0. if args.index_dir else args.beta1,
                                               beta2=0. if args.index_dir else args.beta2,
                                               copurchase_windows=len(copurchase),
+                                              preference_examples=counts, lr=args.lr,
+                                              indexer="fixed" if args.index_dir else "HVQAE",
+                                              warmup_epochs=0 if args.index_dir else args.warmup_epochs,
+                                              warmup_lr=None if args.index_dir or not args.warmup_epochs else args.warmup_lr,
                                               joint_epochs=0 if args.index_dir else args.joint_epochs))
     print(f"Best validation loss {best:.4f}  checkpoint {out}")
 
@@ -268,6 +318,20 @@ def weight(value):
     return number
 
 
+def nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return number
+
+
+def learning_rate(value):
+    number = float(value)
+    if not np.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive learning rate")
+    return number
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
@@ -285,11 +349,13 @@ def main(argv=None):
     train.add_argument("--output_dir", required=True, type=Path)
     train.add_argument("--index_dir", type=Path, help="Reuse indices.item.json and indices.user.json")
     train.add_argument("--max_history", type=positive, default=20)
+    train.add_argument("--warmup_epochs", type=nonnegative, default=1, help="Indexer-only epochs (0 to skip)")
+    train.add_argument("--warmup_lr", type=learning_rate, default=1e-3)
     train.add_argument("--joint_epochs", type=positive, default=1)
     train.add_argument("--beta1", type=weight, default=0.5, help="Joint m-GTR index weight (default 0.5)")
     train.add_argument("--beta2", type=weight, default=1., help="Joint m-GTR token weight (default 1.0)")
     train.add_argument("--epochs", type=positive, default=10)
-    train.add_argument("--lr", type=float, default=1e-3)
+    train.add_argument("--lr", type=learning_rate, default=5e-4)
     train.add_argument("--seed", type=int, default=2023)
     train.set_defaults(func=train_model)
     test.add_argument("--split", choices=["valid", "test"], default="test")
