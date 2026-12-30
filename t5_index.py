@@ -7,11 +7,51 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from threadpoolctl import threadpool_limits
 
 from index.models.rqvae import RQVAE
+
+
+def _direction(x):
+    # K-means can exactly reconstruct a row before the last level. Suppress
+    # roundoff-sized residuals instead of scaling their gradients by 1 / eps.
+    x = x.float()
+    norm = x.norm(dim=1, keepdim=True)
+    return torch.where(norm > 1e-5, x / norm.clamp_min(1e-5), 0.)
+
+
+def _alignment(queries, candidates, weighted):
+    # Eqs. (8)-(10) use negative probabilities, with no outer logarithm.
+    q, c = _direction(queries), _direction(candidates)
+    scores = (1 + q @ c.T) * 0.5
+    positive = scores.diagonal()
+    if weighted:
+        weights = (1 + q @ q.T) * 0.5
+        weights.fill_diagonal_(1.)  # A zero residual still matches itself.
+        scores = scores - weights.clamp_min(1e-6).log()
+    return -(positive - scores.logsumexp(dim=1)).exp().mean()
+
+
+def alignment(queries, candidates, weighted=False):
+    # Keep all in-batch negatives without retaining M quadratic graphs per branch.
+    if len(queries) > 512 and torch.is_grad_enabled():
+        return checkpoint(_alignment, queries, candidates, weighted, use_reentrant=False)
+    return _alignment(queries, candidates, weighted)
+
+
+def token_alignment(latent, codes, levels):
+    # Retrieve actual codewords. The straight-through output of the quantizer
+    # would cut the codebook gradient and cancel the next residual's gradient.
+    residual = latent
+    losses = []
+    for m, level in enumerate(levels):
+        word = level.embedding(codes[:, m])
+        losses.append(alignment(residual, word, weighted=True))
+        residual = residual - word
+    return torch.stack(losses).mean()
 
 
 def text_features(texts, width, seed):
@@ -51,11 +91,15 @@ class DynamicIndex(nn.Module):
             sample = torch.randperm(len(keys), device=features.device)[:4096]
             self.rqvae.get_indices(features[sample])
 
-    def forward(self, keys):
+    def forward(self, keys, token_weight=0.):
         feats = self.features[[self.rows[k] for k in keys]]
-        reconstructed, quantization, codes = self.rqvae(feats)
+        latent = self.rqvae.encoder(feats)
+        quantized, quantization, codes = self.rqvae.rq(latent)
+        reconstructed = self.rqvae.decoder(quantized)
         loss, _ = self.rqvae.compute_loss(reconstructed, quantization, feats)
-        return codes + self.offsets, reconstructed, loss
+        if token_weight:
+            loss = loss + token_weight * token_alignment(latent, codes, self.rqvae.rq.vq_layers)
+        return codes + self.offsets, feats, loss
 
     @torch.no_grad()
     def export(self, suffix=False):
@@ -82,32 +126,31 @@ class DualIndex(nn.Module):
             self.items = DynamicIndex(items, features[:len(items)], "abcd", vocab)
             self.users = DynamicIndex(users, features[len(items):], "zyxw", vocab)
 
-    def forward(self, model, rows):
-        # Quantize each distinct entity once. Column zero holds the target, never history.
-        users = list(dict.fromkeys(uid for uid, _, _ in rows))
-        items = list(dict.fromkeys(key for _, target, hist in rows for key in [target, *hist]))
-        user_sid, user_repr, user_loss = self.users(users)
-        item_sid, item_repr, item_loss = self.items(items)
-        device = item_sid.device
-        user_pos = {key: i for i, key in enumerate(users)}
-        item_pos = {key: i for i, key in enumerate(items)}
+    def forward(self, model, rows, predict_user=False, beta1=0.5, beta2=1.0):
+        # Swap entity roles for User Co-Purchase. Each branch has its own
+        # negative pool of distinct entities, including the prediction targets.
+        source, target_index = (self.items, self.users) if predict_user else (self.users, self.items)
+        anchors = list(dict.fromkeys(key for key, _, _ in rows))
+        entities = list(dict.fromkeys(key for _, target, hist in rows for key in [target, *hist]))
+        anchor_sid, anchor_text, anchor_loss = source(anchors, beta2 / 2)
+        entity_sid, entity_text, entity_loss = target_index(entities, beta2 / 2)
+        device = entity_sid.device
+        anchor_pos = {key: i for i, key in enumerate(anchors)}
+        entity_pos = {key: i for i, key in enumerate(entities)}
         width = max(len(hist) for _, _, hist in rows) + 1
-        positions = [[item_pos[target], *[item_pos[k] for k in hist], *[-1] * (width - len(hist) - 1)]
+        positions = [[entity_pos[target], *[entity_pos[k] for k in hist], *[-1] * (width - len(hist) - 1)]
                      for _, target, hist in rows]
         positions = torch.tensor(positions, device=device)
-        valid = positions.ne(-1)
-        history = item_sid[positions[:, 1:]].masked_fill(~valid[:, 1:, None], 0)
-        prefix = user_sid[[user_pos[uid] for uid, _, _ in rows]]
+        history = entity_sid[positions[:, 1:]].masked_fill(positions[:, 1:, None].eq(-1), 0)
+        prefix = anchor_sid[[anchor_pos[key] for key, _, _ in rows]]
         inputs = torch.cat((prefix, history.flatten(1)), dim=1)
-        labels = F.pad(item_sid[positions[:, 0]], (0, 1), value=1)
+        labels = F.pad(entity_sid[positions[:, 0]], (0, 1), value=1)
 
-        # Couple the T5 encoder and the two RQ decoders via ED2-style alignment.
-        hidden = model.encoder(input_ids=torch.cat((user_sid, item_sid))).last_hidden_state.mean(1)
-        user_align = F.mse_loss(hidden[:len(users)].float(), user_repr.float())
-        a = F.normalize(hidden[len(users):].float(), dim=1)[positions]
-        b = F.normalize(item_repr.float(), dim=1)[positions]
-        scores = torch.bmm(a, b.transpose(1, 2)) / 0.1
-        scores = scores.masked_fill(~valid[:, None, :], -torch.inf)
-        targets = torch.arange(width, device=device).expand_as(positions).masked_fill(~valid, -100)
-        item_align = F.cross_entropy(scores.flatten(0, 1), targets.flatten())
-        return inputs, labels, user_loss + item_loss + user_align + item_align
+        auxiliary = anchor_loss + entity_loss
+        if beta1:
+            sids = torch.cat((anchor_sid, entity_sid))
+            hidden = model.encoder(input_ids=sids).last_hidden_state.mean(1)
+            id_loss = (alignment(hidden[:len(anchors)], anchor_text)
+                       + alignment(hidden[len(anchors):], entity_text)) / 2
+            auxiliary = auxiliary + beta1 * id_loss
+        return inputs, labels, auxiliary

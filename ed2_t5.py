@@ -13,6 +13,7 @@ from transformers import T5Config, T5ForConditionalGeneration
 from dataset_utils import HistoryWindows
 from evaluate import get_metrics_results
 from t5_beam import CatalogBeam
+from t5_copurchase import copurchase_windows
 
 
 def read_json(path):
@@ -71,15 +72,17 @@ class SIDs:
         if len(set(map(tuple, self.items.values()))) != len(items):
             raise ValueError("Duplicate item SIDs. Keep the ED2 collision suffixes.")
 
-    def inputs(self, queries):
-        seqs = [self.users[user] + [t for key in hist for t in self.items[key]]
-                for user, hist in queries]
+    def inputs(self, queries, predict_user=False):
+        anchors, entities = (self.items, self.users) if predict_user else (self.users, self.items)
+        seqs = [anchors[key] + [t for other in hist for t in entities[other]]
+                for key, hist in queries]
         width = max(map(len, seqs))
         return torch.tensor([s + [0] * (width - len(s)) for s in seqs], device=self.device)
 
-    def batch(self, rows):
-        inputs = self.inputs((u, hist) for u, _, hist in rows)
-        labels = torch.tensor([self.items[target] + [1] for _, target, _ in rows], device=self.device)
+    def batch(self, rows, predict_user=False):
+        inputs = self.inputs(((key, hist) for key, _, hist in rows), predict_user)
+        targets = self.users if predict_user else self.items
+        labels = torch.tensor([targets[target] + [1] for _, target, _ in rows], device=self.device)
         return inputs, labels, 0.
 
 
@@ -92,18 +95,29 @@ def build_model(vocab_size):
     ))
 
 
-def run_epoch(model, examples, encode, batch_size, optimizer=None):
+def run_epoch(model, examples, encode, batch_size, optimizer=None, copurchase=None):
     start = perf_counter()
     training = optimizer is not None
     model.train(training)
-    batches = DataLoader(examples, batch_size=batch_size, shuffle=training, collate_fn=list)
+    # Each batch predicts one SID type. User and item targets can differ in length.
+    datasets = [examples]
+    if training and copurchase:
+        datasets.append(copurchase)
+    loaders = [DataLoader(data, batch_size=batch_size, shuffle=training, collate_fn=list)
+               for data in datasets]
+    tasks = [i for i, loader in enumerate(loaders) for _ in range(len(loader))]
+    if training:
+        np.random.shuffle(tasks)
+    batches = [iter(loader) for loader in loaders]
+    count = sum(map(len, datasets))
     total = torch.zeros((), device=model.device)
     bf16 = model.device.type == "cuda" and torch.cuda.is_bf16_supported()
     with torch.set_grad_enabled(training):
-        for step, rows in enumerate(batches, 1):
+        for step, task in enumerate(tasks, 1):
+            rows = next(batches[task])
             if training:
                 optimizer.zero_grad(set_to_none=True)
-            inputs, labels, auxiliary = encode(rows)
+            inputs, labels, auxiliary = encode(rows, predict_user=task == 1)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
                 loss = model(input_ids=inputs, attention_mask=inputs.ne(0),
                              labels=labels, use_cache=False).loss + auxiliary
@@ -112,25 +126,29 @@ def run_epoch(model, examples, encode, batch_size, optimizer=None):
                 torch.nn.utils.clip_grad_norm_(optimizer.param_groups[0]["params"], 1.)
                 optimizer.step()
                 if step % 100 == 0:
-                    print(f"  step {step}/{len(batches)}  loss {loss.item():.4f}", flush=True)
+                    print(f"  step {step}/{len(tasks)}  loss {loss.item():.4f}", flush=True)
             total += loss.detach().float() * len(rows)
-    value = total.item() / len(examples)
+    value = total.item() / count
     if not np.isfinite(value):
         raise FloatingPointError("Non-finite loss")
     if training:
-        print(f"  {len(examples) / (perf_counter() - start):,.1f} training examples/s", flush=True)
+        print(f"  {count / (perf_counter() - start):,.1f} training examples/s", flush=True)
     return value
 
 
-def joint_train(args, folder, train, vocab):
+def joint_train(args, folder, train, copurchase, vocab):
     from t5_index import DualIndex
 
     dual = DualIndex(folder, args.dataset, vocab, 128, args.device, args.seed)
     check_coverage(train.sequences, dual.items.rows, dual.users.rows)
     model = build_model(len(vocab)).to(args.device)
     optimizer = torch.optim.AdamW([*model.parameters(), *dual.parameters()], lr=args.lr)
+
+    def encode(rows, predict_user):
+        return dual(model, rows, predict_user=predict_user, beta1=args.beta1, beta2=args.beta2)
+
     for epoch in range(args.joint_epochs):
-        loss = run_epoch(model, train, lambda rows: dual(model, rows), args.batch_size, optimizer)
+        loss = run_epoch(model, train, encode, args.batch_size, optimizer, copurchase)
         print(f"Joint epoch {epoch + 1}  loss {loss:.4f}", flush=True)
     dual.eval()
     return model, dual.items.export(suffix=True), dual.users.export()
@@ -144,17 +162,22 @@ def train_model(args):
     train = HistoryWindows(sequences, args.max_history, holdout=2)
     if not len(train):
         raise ValueError("Training requires at least one user with four or more interactions")
+    reverse = folder / f"{args.dataset}.inter.user.json"
+    copurchase = copurchase_windows(sequences, args.max_history, reverse)
+    order = reverse.name if reverse.is_file() else "forward-file order"
+    print(f"{len(train):,} SeqRec and {len(copurchase):,} User Co-Purchase windows ({order})")
     valid = held_out(sequences, "valid", args.max_history)
     out = args.output_dir
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"Choose an empty output directory to avoid mixing checkpoints and indices: {out}")
     vocab = {"<pad>": 0, "</s>": 1}
     if args.index_dir:
+        print("Reusing fixed indices. Joint training and m-GTR are disabled.")
         items = read_json(args.index_dir / "indices.item.json")
         users = read_json(args.index_dir / "indices.user.json")
     else:
-        print("Building dual indices from local item and user text", flush=True)
-        model, items, users = joint_train(args, folder, train, vocab)
+        print(f"Joint m-GTR weights: beta1={args.beta1}, beta2={args.beta2}", flush=True)
+        model, items, users = joint_train(args, folder, train, copurchase, vocab)
     check_coverage(sequences, items, users)
     sids = SIDs(items, users, vocab, args.device)
     if args.index_dir:
@@ -168,18 +191,21 @@ def train_model(args):
     write_json(out / "indices.user.json", users)
     write_json(out / "sid_vocab.json", vocab)
     print(f"{model.num_parameters():,} T5 parameters, {len(vocab)} tokens, "
-          f"{len(train):,} train windows, {len(valid):,} validation users", flush=True)
+          f"{len(valid):,} validation users", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     best = float("inf")
     for epoch in range(1, args.epochs + 1):
-        loss = run_epoch(model, train, sids.batch, args.batch_size, optimizer)
+        loss = run_epoch(model, train, sids.batch, args.batch_size, optimizer, copurchase)
         val = run_epoch(model, valid, sids.batch, args.batch_size)
-        print(f"SeqRec epoch {epoch}  train {loss:.4f}  valid {val:.4f}", flush=True)
+        print(f"Fixed SID epoch {epoch}  train {loss:.4f}  SeqRec valid {val:.4f}", flush=True)
         if val < best:
             best = val
             model.save_pretrained(out)
             write_json(out / "run.json", dict(dataset=args.dataset, max_history=args.max_history,
                                               seed=args.seed, best_epoch=epoch, valid_loss=val,
+                                              beta1=0. if args.index_dir else args.beta1,
+                                              beta2=0. if args.index_dir else args.beta2,
+                                              copurchase_windows=len(copurchase),
                                               joint_epochs=0 if args.index_dir else args.joint_epochs))
     print(f"Best validation loss {best:.4f}  checkpoint {out}")
 
@@ -235,6 +261,13 @@ def positive(value):
     return number
 
 
+def weight(value):
+    number = float(value)
+    if not np.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("expected a finite non-negative weight")
+    return number
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
@@ -253,6 +286,8 @@ def main(argv=None):
     train.add_argument("--index_dir", type=Path, help="Reuse indices.item.json and indices.user.json")
     train.add_argument("--max_history", type=positive, default=20)
     train.add_argument("--joint_epochs", type=positive, default=1)
+    train.add_argument("--beta1", type=weight, default=0.5, help="Joint m-GTR index weight (default 0.5)")
+    train.add_argument("--beta2", type=weight, default=1., help="Joint m-GTR token weight (default 1.0)")
     train.add_argument("--epochs", type=positive, default=10)
     train.add_argument("--lr", type=float, default=1e-3)
     train.add_argument("--seed", type=int, default=2023)
