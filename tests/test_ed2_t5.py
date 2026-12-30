@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from dataset_utils import HistoryWindows
@@ -76,10 +77,14 @@ class ED2T5Test(unittest.TestCase):
             self.assertTrue(labels[:, -1].eq(1).all())
 
     def test_mgtr_independent_weights_and_original_text_targets(self):
+        np.random.seed(15)  # K-means uses NumPy's RNG.
         torch.manual_seed(15)
         index = DualIndex(self.data, "tiny", self.vocab, 128, "cpu", 12).eval()
         model = build_model(len(self.vocab)).eval()
-        rows = [("0", "2", ["1", "0"]), ("1", "1", ["2"])]
+        # A pair of users can share a code and give a valid zero contrastive
+        # gradient. Include the whole tiny catalog when checking every level.
+        keys = list(self.history)
+        rows = [(key, key, ["0"]) for key in keys]
         base = index(model, rows, beta1=0, beta2=0)[2]
         index_only = index(model, rows, beta1=1, beta2=0)[2] - base
         token_only = index(model, rows, beta1=0, beta2=1)[2] - base
@@ -87,7 +92,7 @@ class ED2T5Test(unittest.TestCase):
         torch.testing.assert_close(mixed, base + 0.25 * index_only + 1.5 * token_only)
 
         expected_id, expected_token = 0., 0.
-        for side, keys in [(index.users, ["0", "1"]), (index.items, ["2", "1", "0"])]:
+        for side in (index.users, index.items):
             text = side.features[[side.rows[key] for key in keys]]
             latent = side.hvqae.encoder(text)
             codes = side.hvqae.get_indices(text)
