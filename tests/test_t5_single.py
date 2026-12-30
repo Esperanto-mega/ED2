@@ -8,8 +8,8 @@ import numpy as np
 import torch
 
 from dataset_utils import HistoryWindows
-from ed2_t5 import SIDs, build_model, interactions, load_checkpoint, main
-from t5_index import SingleIndex, alignment, token_alignment
+from ed2_t5 import SIDs, interactions, load_checkpoint, main
+from t5_index import DynamicIndex, SingleIndex
 from t5_single import SingleTasks
 
 
@@ -38,31 +38,42 @@ class ED2T5SingleTest(unittest.TestCase):
         (self.data / "tiny.user.json").write_text(json.dumps(users))
         return items, users
 
-    def test_joint_item_only_inputs_and_full_mgtr_weights(self):
+    def test_joint_item_only_inputs_and_per_row_rq_loss(self):
         items, _ = self._metadata()
         np.random.seed(23)
         torch.manual_seed(23)
         vocab = {"<pad>": 0, "</s>": 1}
-        index = SingleIndex(self.data, "tiny", vocab, 128, "cpu", 23).eval()
-        self.assertIsNone(index.users)
+        train = HistoryWindows(interactions(self.data, "tiny"), 3, holdout=2)
+        tasks = SingleTasks(self.data, "tiny", train, vocab, self.root)
+        index = SingleIndex(self.data, "tiny", vocab, 128, "cpu", 23)
+        self.assertIsInstance(index.items, DynamicIndex)
+        self.assertFalse(hasattr(index, "users"))
         self.assertTrue(all(name.startswith("items.") for name, _ in index.named_parameters()))
-        model = build_model(len(vocab)).eval()
-        rows = [("a", "0", ["1", "2"]), ("b", "3", ["2"])]
-        side = index.items
-        latent, codes, hvqae = side.hvqae(side.features[:4])
-        ids = codes + side.offsets
-        hidden = model.encoder(input_ids=ids).last_hidden_state.mean(1)
-        id_loss = alignment(hidden, side.features[:4])
-        token_loss = token_alignment(latent, codes, side.hvqae.levels)
-        for b1, b2 in [(0., 0.), (0., 1.), (1., 0.), (0.3, 1.2)]:
-            x, y, aux = index(model, rows, beta1=b1, beta2=b2)
-            torch.testing.assert_close(aux, hvqae + b1 * id_loss + b2 * token_loss)
-        torch.testing.assert_close(x[0], ids[1:3].flatten())
+        levels = index.items.rqvae.rq.vq_layers
+        self.assertEqual(len(levels), 4)
+        self.assertTrue(all(q.use_nearest and q.embedding.embedding_dim == 32 for q in levels))
+
+        # Equal-length rows may share a forward pass. Each row still contributes its own mean.
+        rows = [("a", "0", ["1", "2", "1"]), ("b", "3", ["2"]), ("c", "2", ["3", "1", "0"])]
+        groups = [history + [target] for _, target, history in rows]
+        x, y, aux = tasks.batch("seqrec", rows, index.lookup)
+        with torch.no_grad():
+            ids = index.items(["0", "1", "2", "3"])[0]
+            expected = sum(index.items(group)[2] for group in groups) / sum(map(len, groups))
+        torch.testing.assert_close(aux, expected)
+        torch.testing.assert_close(x[0], ids[[1, 2, 1]].flatten())
         torch.testing.assert_close(x[1, :4], ids[2])
         self.assertTrue(x[1, 4:].eq(0).all())
-        torch.testing.assert_close(y[:, :-1], ids[[0, 3]])
+        torch.testing.assert_close(x[2], ids[[3, 1, 0]].flatten())
+        torch.testing.assert_close(y[:, :-1], ids[[0, 3, 2]])
         self.assertTrue(y[:, -1].eq(1).all())
-        self.assertEqual(len(index.items.rows), len(items))
+        aux.backward()
+        for param in [next(index.items.rqvae.encoder.parameters()), *(q.embedding.weight for q in levels)]:
+            self.assertTrue(param.grad.isfinite().all())
+            self.assertGreater(param.grad.norm(), 0.)
+        exported = index.items.export(suffix=True)
+        self.assertEqual(exported, index.eval().items.export(suffix=True))
+        self.assertEqual(len(set(map(tuple, exported.values()))), len(items))
 
     def test_text_directions_fusion_and_split(self):
         items, users = self._metadata()
@@ -110,7 +121,8 @@ class ED2T5SingleTest(unittest.TestCase):
         main(self.train + ["--variant", "single", "--output_dir", str(out)])
         _, sids, run = load_checkpoint(out, "cpu")
         self.assertEqual(run["variant"], "single")
-        self.assertEqual((run["warmup_epochs"], run["joint_epochs"], run["copurchase_windows"]), (1, 1, 0))
+        self.assertEqual((run["indexer"], run["joint_epochs"]), ("RQVAE", 1))
+        self.assertFalse({"beta1", "beta2", "warmup_epochs", "warmup_lr", "copurchase_windows"} & run.keys())
         shared = dict(seqrec=4, itemsearch=2, preferenceobtain=2, item2index=8, index2item=8)
         self.assertEqual(run["joint_tasks"], dict(shared, inters2title=4, inters2description=4,
                                                   intertitles2item=4, query2item=2))
@@ -148,11 +160,24 @@ class ED2T5SingleTest(unittest.TestCase):
                 main(self.train + ["--variant", "single", "--index_dir", str(source),
                                    "--output_dir", str(out)])
                 _, _, run = load_checkpoint(out, "cpu")
-                self.assertEqual((run["warmup_epochs"], run["joint_epochs"]), (0, 0))
+                self.assertEqual((run["indexer"], run["joint_epochs"]), ("fixed", 0))
                 self.assertEqual(run["joint_tasks"], {})
                 self.assertEqual(run["fixed_tasks"], {"seqrec": 4})
                 self.assertEqual(json.loads((out / "indices.item.json").read_text()), items)
                 self.assertFalse((out / "indices.user.json").exists())
+
+    def test_reused_item_index_limits_catalog_tasks(self):
+        items, _ = self._metadata()
+        indices = {k: [f"<a-{k}>"] for k in items}
+        items["outside"] = {"title": "Unindexed product", "description": ""}
+        (self.data / "tiny.item.json").write_text(json.dumps(items))
+        (self.data / "indices.json").write_text(json.dumps(indices))
+        out = self.root / "fixed"
+        main(self.train + ["--variant", "single", "--index_dir", str(self.data), "--output_dir", str(out)])
+        _, sids, run = load_checkpoint(out, "cpu")
+        self.assertEqual(set(sids.items), set(indices))
+        self.assertEqual(run["fixed_tasks"]["item2index"], len(indices))
+        self.assertEqual(run["fixed_tasks"]["index2item"], len(indices))
 
     def test_legacy_dual_checkpoint_still_requires_user(self):
         items = {str(i): [f"<a-{i}>"] for i in range(8)}
